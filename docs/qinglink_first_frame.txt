@@ -1,0 +1,7 @@
+First message the SW0042 JettaLinkService sends on TCP 31313 (captured 2026-12-16):
+12-byte header + 128-byte Authentication request
+action=0x1301, category=CATEGORY_AUTHENTICATION, command=1 (RequestAuthenticationCertificate)
+
+header: 00 00 00 00 00 00 00 80 00 00 13 01
+payload (128 bytes):
+50ff65b7b668cc77e92584b204729ff1c43963ef3dd725edb3b549c5fd556bc2f66b4f5a14bfd7527b010d147faeaaec64b289a39a800b24994e3f28358941c5c8debdca8525896514da0413e64ee29fc2b480b5c8400238f1d46a2134d729acce5e92c37359167e36649b9c1e36c5a8f812f906c58809f558e72d6523fce62a

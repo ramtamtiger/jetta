@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jetta Bridge</string>
+
+    <!-- Accessibility service -->
+    <string name="accessibility_service_label">Jetta Bridge touch bridge</string>
+    <string name="accessibility_service_description">Replays taps and swipes sent by the head unit onto this phone while mirroring is active. It never reads window content and never inspects other apps.</string>
+
+    <!-- Transport states -->
+    <string name="transport_idle">Disconnected</string>
+    <string name="transport_opening">Opening transport…</string>
+    <string name="transport_handshaking">Handshaking…</string>
+    <string name="transport_ready">Connected</string>
+    <string name="transport_degraded">Unstable link, retrying</string>
+    <string name="transport_closing">Closing…</string>
+
+    <!-- Connect screen -->
+    <string name="connect_title">Connect to the head unit</string>
+    <string name="connect_usb">USB</string>
+    <string name="connect_wifi">Wi-Fi</string>
+    <string name="connect_qr">Pair by QR</string>
+    <string name="connect_reconnect">Reconnect</string>
+    <string name="connect_disconnect">Disconnect</string>
+    <string name="connect_usb_hint">Plug the phone into the car\'s USB port. The head unit must present itself as a FAW-VW Jetta accessory.</string>
+    <string name="connect_wifi_hint">Both devices must be on the same network. The head unit broadcasts its address.</string>
+    <string name="connect_firmware_hint">Firmware SW0042 (152) runs JettaLink on the head unit: port 31313, Wi-Fi Direct address usually 192.168.49.1.</string>
+
+    <!-- Mirror -->
+    <string name="mirror_title">Screen mirroring</string>
+    <string name="mirror_start">Start mirroring</string>
+    <string name="mirror_stop">Stop mirroring</string>
+    <string name="mirror_permission_denied">Screen capture permission was denied</string>
+    <string name="mirror_running">Mirroring</string>
+    <string name="mirror_idle">Mirroring is off</string>
+    <string name="mirror_stopped_by_screen">Mirroring stopped because the screen was turned off or capture was revoked. The link to the head unit is still up — start mirroring again to resume.</string>
+
+    <!-- Touch bridge -->
+    <string name="touch_service_off">Touch bridge is off: taps from the head unit will not reach this phone. Enable the accessibility service to use mirror touch.</string>
+    <string name="touch_service_on">Touch bridge is active</string>
+    <string name="touch_service_open_settings">Open accessibility settings</string>
+
+    <!-- Diagnostics -->
+    <string name="diagnostics_title">Diagnostics</string>
+    <string name="diagnostics_export">Export log</string>
+    <string name="diagnostics_share_title">Share Jetta Bridge log</string>
+    <string name="diagnostics_clear">Clear log</string>
+    <string name="diagnostics_build">Build</string>
+    <string name="diagnostics_frames_in">Frames in</string>
+    <string name="diagnostics_frames_out">Frames out</string>
+    <string name="diagnostics_protocol">Protocol</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_mirror_section">Mirroring</string>
+    <string name="settings_resolution">Capture resolution</string>
+    <string name="settings_bitrate">Video bitrate</string>
+    <string name="settings_keep_screen_on">Keep the screen on while mirroring</string>
+
+    <!-- Errors -->
+    <string name="error_frame_overflow">Rejected a frame that exceeded the size limit</string>
+    <string name="error_protocol_major">The head unit speaks an incompatible protocol version</string>
+    <string name="error_transport_closed">The transport closed unexpectedly</string>
+    <string name="error_qr_invalid">This QR code is not a valid pairing code</string>
+    <string name="error_camera_permission">Camera permission is needed to scan the head unit QR code.</string>
+    <string name="error_qr_expired">This pairing code has expired</string>
+    <string name="error_wifi_permission">Nearby Wi-Fi permission is required to discover the head unit</string>
+    <string name="error_wifi_failed">Could not reach the head unit over Wi-Fi</string>
+    <string name="previous_crash">The previous run ended with an error (%1$s). Export the log to see the details.</string>
+    <string name="battery_optimised">Android may stop the connection in the background to save power. Allow Jetta Bridge to run without battery restrictions to keep the link alive.</string>
+    <string name="battery_optimised_fix">Allow background work</string>
+
+    <!-- QR -->
+    <string name="qr_title">Scan the pairing code</string>
+    <string name="qr_hint">Point the camera at the QR code shown on the head unit.</string>
+</resources>

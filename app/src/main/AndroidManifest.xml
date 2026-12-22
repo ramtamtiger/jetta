@@ -1,0 +1,203 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Transport: the bridge talks to the head unit over USB and/or the local network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+
+    <!-- Wi-Fi discovery on Android 13+ requires the nearby-devices grant. -->
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES"
+        android:usesPermissionFlags="neverForLocation" />
+    <!-- Wi-Fi Direct discovery on Android 12 and older. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+
+    <!-- QR pairing uses the camera. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+
+    <!-- Mirroring and the long-lived transport both run in a foreground service. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Mirror audio capture (AudioPlaybackCapture). -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Shizuku privileged shell (optional isolation). -->
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+    <!-- Optional Bluetooth trigger. -->
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+    <!-- Optional forced landscape for apps launched from the sandbox. -->
+    <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+
+    <!-- Diagnostics export writes a log file into app-specific storage only. -->
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.wifi.direct" android:required="false" />
+
+    <!-- Android 11+ package visibility: the sandbox must see every installed launcher app. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <application
+        android:name=".BridgeApplication"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.JettaBridge">
+
+        <activity
+            android:name=".ui.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:windowSoftInputMode="adjustResize">
+
+            <!-- The head unit announces itself as a USB accessory; this filter starts the app. -->
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
+                android:resource="@xml/usb_accessory_filter" />
+        </activity>
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="false"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <activity
+            android:name=".ui.QrScanActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
+        <activity
+            android:name=".ui.SandboxActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:screenOrientation="landscape"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <service
+            android:name=".LinkService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice|mediaProjection" />
+
+        <!-- Hosts the QingLink SDK service core (the same bind actions as the working app). -->
+        <service
+            android:name=".core.qinglink.QingLinkHostService"
+            android:enabled="true"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.qinggan.qinglink.QINGLINK" />
+                <action android:name="com.qinggan.qinglink.QINGLINKREQUEST" />
+                <action android:name="com.qinggan.qinglink.USB_CONNECT" />
+                <action android:name="com.qinggan.qinglink.CONNECT" />
+                <action android:name="com.qinggan.qinglink.LINKCONTROL" />
+                <action android:name="com.qinggan.qinglink.BROADCAST" />
+                <action android:name="com.qinggan.qinglink.FILETRANSFER" />
+                <action android:name="com.qinggan.qinglink.GROUPCAST" />
+                <action android:name="com.qinggan.qinglink.transproxy" />
+                <action android:name="com.qinggan.qinglink.link" />
+                <action android:name="com.qinggan.qinglink.hu.CAST" />
+                <action android:name="com.qinggan.qinglink.hu.CASTDISPLAY" />
+                <action android:name="com.qinggan.qinglink.hu.VIDEO" />
+                <action android:name="com.qinggan.qinglink.hu.TOUCH" />
+                <action android:name="com.qinggan.qinglink.hu.BUTTON" />
+                <action android:name="com.qinggan.qinglink.hu.AUDIO" />
+                <action android:name="com.qinggan.qinglink.hu.VOICE" />
+                <action android:name="com.qinggan.qinglink.hu.VOLUME" />
+                <action android:name="com.qinggan.qinglink.hu.CANBUS" />
+                <action android:name="com.qinggan.qinglink.hu.RADIO" />
+                <action android:name="com.qinggan.qinglink.hu.RADAR" />
+                <action android:name="com.qinggan.qinglink.hu.HOTWORD" />
+                <action android:name="com.qinggan.qinglink.hu.SYSTEMEVENT" />
+                <action android:name="com.qinggan.qinglink.hu.SYSTEMSTATUS" />
+                <action android:name="com.qinggan.qinglink.hu.SYNCHRONIZATION" />
+                <action android:name="com.qinggan.qinglink.hu.LOCATION" />
+                <action android:name="com.qinggan.qinglink.hu.OPERATOR" />
+                <action android:name="com.qinggan.qinglink.hu.INPUTMETHOD" />
+                <action android:name="com.qinggan.qinglink.hu.LOCALMUSIC" />
+                <action android:name="com.qinggan.qinglink.hu.ANCS" />
+                <action android:name="com.qinggan.qinglink.hu.BACKLIGHT" />
+                <action android:name="com.qinggan.qinglink.hu.BLUETOOTHHEADSET" />
+                <action android:name="com.qinggan.qinglink.hu.MICPHONEMODE" />
+                <action android:name="com.qinggan.qinglink.hu.PROXYCLIENT" />
+                <action android:name="com.qinggan.qinglink.md.CAST" />
+                <action android:name="com.qinggan.qinglink.md.VIDEO" />
+                <action android:name="com.qinggan.qinglink.md.TOUCH" />
+                <action android:name="com.qinggan.qinglink.md.TOUCHSTREAM" />
+                <action android:name="com.qinggan.qinglink.md.BUTTON" />
+                <action android:name="com.qinggan.qinglink.md.AUDIO" />
+                <action android:name="com.qinggan.qinglink.md.VOICE" />
+                <action android:name="com.qinggan.qinglink.md.VOLUME" />
+                <action android:name="com.qinggan.qinglink.md.CANBUS" />
+                <action android:name="com.qinggan.qinglink.md.RADIO" />
+                <action android:name="com.qinggan.qinglink.md.RADAR" />
+                <action android:name="com.qinggan.qinglink.md.HOTWORD" />
+                <action android:name="com.qinggan.qinglink.md.SYSTEMEVENT" />
+                <action android:name="com.qinggan.qinglink.md.SYSTEMSTATUS" />
+                <action android:name="com.qinggan.qinglink.md.SYNCHRONIZATION" />
+                <action android:name="com.qinggan.qinglink.md.LOCATION" />
+                <action android:name="com.qinggan.qinglink.md.OPERATOR" />
+                <action android:name="com.qinggan.qinglink.md.INPUTMETHOD" />
+                <action android:name="com.qinggan.qinglink.md.LOCALMUSIC" />
+                <action android:name="com.qinggan.qinglink.md.ANCS" />
+                <action android:name="com.qinggan.qinglink.md.BACKLIGHT" />
+                <action android:name="com.qinggan.qinglink.md.BLUETOOTHHEADSET" />
+                <action android:name="com.qinggan.qinglink.md.MICPHONEMODE" />
+            </intent-filter>
+        </service>
+
+        <!-- Receives touches from the head unit and replays them as local gestures. -->
+        <service
+            android:name=".core.mirror.MirrorTouchService"
+            android:exported="true"
+            android:label="@string/accessibility_service_label"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/mirror_touch_service" />
+        </service>
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+    </application>
+
+</manifest>

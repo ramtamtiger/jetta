@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The head unit must present itself as one of these USB accessories for Android to
+  start this app on plug-in. Add a new <usb-accessory> element to support another
+  car model; no code change is required.
+-->
+<resources>
+    <usb-accessory manufacturer="FAW-VW" model="Jetta" version="0.39" />
+    <usb-accessory manufacturer="pateo" model="QingLink" />
+</resources>

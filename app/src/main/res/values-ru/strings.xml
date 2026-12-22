@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jetta Bridge</string>
+
+    <string name="accessibility_service_label">Jetta Bridge: мост касаний</string>
+    <string name="accessibility_service_description">Передаёт нажатия и свайпы с магнитолы на экран этого телефона, пока включено зеркало. Не читает содержимое окон и не просматривает другие приложения.</string>
+
+    <string name="transport_idle">Нет подключения</string>
+    <string name="transport_opening">Открываем канал…</string>
+    <string name="transport_handshaking">Согласование…</string>
+    <string name="transport_ready">Подключено</string>
+    <string name="transport_degraded">Канал нестабилен, повторяем</string>
+    <string name="transport_closing">Закрываем…</string>
+
+    <string name="connect_title">Подключение к магнитоле</string>
+    <string name="connect_usb">USB</string>
+    <string name="connect_wifi">Wi-Fi</string>
+    <string name="connect_qr">Сопряжение по QR</string>
+    <string name="connect_reconnect">Переподключить</string>
+    <string name="connect_disconnect">Отключить</string>
+    <string name="connect_usb_hint">Подключите телефон к USB-порту автомобиля. Магнитола должна представляться аксессуаром FAW-VW Jetta.</string>
+    <string name="connect_wifi_hint">Оба устройства должны быть в одной сети. Магнитола сообщает свой адрес широковещательно.</string>
+    <string name="connect_firmware_hint">Прошивка SW0042 (152) поднимает на магнитоле JettaLink: порт 31313, адрес в Wi-Fi Direct обычно 192.168.49.1.</string>
+
+    <string name="mirror_title">Зеркало экрана</string>
+    <string name="mirror_start">Включить зеркало</string>
+    <string name="mirror_stop">Выключить зеркало</string>
+    <string name="mirror_permission_denied">Разрешение на захват экрана отклонено</string>
+    <string name="mirror_running">Зеркало работает</string>
+    <string name="mirror_idle">Зеркало выключено</string>
+    <string name="mirror_stopped_by_screen">Зеркало остановлено, потому что экран выключился или захват был отозван. Связь с магнитолой при этом сохраняется — включите зеркало снова, чтобы продолжить.</string>
+
+    <string name="touch_service_off">Мост касаний выключен: нажатия с магнитолы не доходят до телефона. Включите службу специальных возможностей, чтобы работало зеркальное управление.</string>
+    <string name="touch_service_on">Мост касаний активен</string>
+    <string name="touch_service_open_settings">Открыть настройки специальных возможностей</string>
+
+    <string name="diagnostics_title">Диагностика</string>
+    <string name="diagnostics_export">Экспорт журнала</string>
+    <string name="diagnostics_share_title">Отправить журнал Jetta Bridge</string>
+    <string name="diagnostics_clear">Очистить журнал</string>
+    <string name="diagnostics_build">Сборка</string>
+    <string name="diagnostics_frames_in">Принято кадров</string>
+    <string name="diagnostics_frames_out">Отправлено кадров</string>
+    <string name="diagnostics_protocol">Протокол</string>
+
+    <string name="settings_title">Настройки</string>
+    <string name="settings_mirror_section">Зеркало</string>
+    <string name="settings_resolution">Разрешение захвата</string>
+    <string name="settings_bitrate">Битрейт видео</string>
+    <string name="settings_keep_screen_on">Не гасить экран при зеркале</string>
+
+    <string name="error_frame_overflow">Кадр превысил допустимый размер и был отвергнут</string>
+    <string name="error_protocol_major">Магнитола говорит на несовместимой версии протокола</string>
+    <string name="error_transport_closed">Канал неожиданно закрылся</string>
+    <string name="error_qr_invalid">Этот QR-код не является кодом сопряжения</string>
+    <string name="error_camera_permission">Для сканирования QR-кода магнитолы нужно разрешение на камеру.</string>
+    <string name="error_qr_expired">Срок действия кода сопряжения истёк</string>
+    <string name="error_wifi_permission">Для поиска магнитолы нужно разрешение на устройства поблизости</string>
+    <string name="error_wifi_failed">Не удалось связаться с магнитолой по Wi-Fi</string>
+    <string name="previous_crash">Прошлый запуск завершился ошибкой (%1$s). Нажмите «Экспорт журнала», чтобы увидеть подробности.</string>
+    <string name="battery_optimised">Android может отключить соединение в фоне ради экономии заряда. Разрешите Jetta Bridge работать без ограничений батареи, чтобы связь не пропадала.</string>
+    <string name="battery_optimised_fix">Разрешить работу в фоне</string>
+
+    <string name="qr_title">Сканирование кода сопряжения</string>
+    <string name="qr_hint">Наведите камеру на QR-код, показанный на магнитоле.</string>
+</resources>
