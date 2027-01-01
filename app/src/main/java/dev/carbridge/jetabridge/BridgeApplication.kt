@@ -20,6 +20,11 @@ class BridgeApplication : Application() {
     lateinit var container: AppContainer
         private set
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        Diag.log.info("App", "MEMORY_TRIM level=$level ${dev.carbridge.jetabridge.core.diagnostics.processSample()}")
+    }
+
     override fun onCreate() {
         super.onCreate()
         // Keep every journal line on disk before installing the crash handler: a process

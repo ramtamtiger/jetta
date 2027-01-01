@@ -120,6 +120,39 @@ class SandboxActivity : ComponentActivity() {
         }
     }
 
+    private var pcmDisplay = -1
+    private val audioConsent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val display = pcmDisplay
+        pcmDisplay = -1
+        val data = result.data
+        if (result.resultCode == RESULT_OK && data != null && display >= 0 &&
+            display == QingLinkMirror.activeCarDisplay
+        ) {
+            LinkService.startQingLinkMirror(applicationContext, data, display)
+        }
+    }
+
+    private val audioPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
+        if (allowed) requestCarAudio()
+        else Toast.makeText(this, "Для PCM нужен доступ к записи звука", Toast.LENGTH_LONG).show()
+    }
+
+    fun requestCarAudio() {
+        val display = QingLinkMirror.activeCarDisplay
+        if (display < 0 || virtualInstance || pcmDisplay >= 0 || Build.VERSION.SDK_INT < 29) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            audioPermission.launch(Manifest.permission.RECORD_AUDIO)
+            return
+        }
+        pcmDisplay = display
+        runCatching {
+            audioConsent.launch(getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
+        }.onFailure {
+            pcmDisplay = -1
+            Toast.makeText(this, "Не удалось запросить захват звука", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -676,9 +709,9 @@ private fun SandboxRoot(onVirtualDisplay: Boolean = false) {
     var btMac by remember { mutableStateOf(SandboxStore.bluetoothDeviceMac(context)) }
     var btName by remember { mutableStateOf(SandboxStore.bluetoothDeviceName(context)) }
     var btDevices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
-    val isolationActive by produceState(initialValue = SandboxIsolation.isActive()) {
+    val session by produceState(initialValue = QingLinkMirror.activeCarDisplay to QingLinkMirror.carAudioRequested) {
         while (true) {
-            value = SandboxIsolation.isActive()
+            value = QingLinkMirror.activeCarDisplay to QingLinkMirror.carAudioRequested
             delay(500)
         }
     }
@@ -781,6 +814,12 @@ private fun SandboxRoot(onVirtualDisplay: Boolean = false) {
         }
     }
 
+    val phoneCasting = !onVirtualDisplay && activity != null && session.first >= 0
+    var blackScreen by remember(session.first) { mutableStateOf(false) }
+    if (blackScreen && phoneCasting && dimScreen) {
+        BlackPhoneScreen { blackScreen = false }
+        return
+    }
     if (showFace) {
         CarFacePreview(onBack = { showFace = false })
     } else if (showSettings) {
@@ -904,8 +943,12 @@ private fun SandboxRoot(onVirtualDisplay: Boolean = false) {
         )
     } else if (showSound) {
         SoundScreen(
-            muteAudio = muteAudio,
-            onMuteAudio = { muteAudio = it; SandboxStore.setMuteAudio(context, it) },
+            canCapture = phoneCasting && Build.VERSION.SDK_INT >= 29,
+            requested = session.second,
+            onAudio = {
+                if (QingLinkMirror.carAudioRequested) QingLinkMirror.stopCarAudio()
+                else activity?.requestCarAudio()
+            },
             legacyMirror = legacyMirror,
             onLegacyMirror = { enabled ->
                 legacyMirror = enabled
@@ -918,6 +961,8 @@ private fun SandboxRoot(onVirtualDisplay: Boolean = false) {
         )
     } else if (showDisplay) {
         DisplayPowerScreen(
+            canBlank = phoneCasting,
+            onBlank = { blackScreen = true },
             dimScreen = dimScreen,
             onDimScreen = { dimScreen = it; SandboxStore.setDimScreen(context, it); LinkService.refreshPowerPolicy(context) },
             forceLandscape = forceLandscape,
@@ -1070,8 +1115,9 @@ private fun JettaLogoHome(
 
 @Composable
 private fun SoundScreen(
-    muteAudio: Boolean,
-    onMuteAudio: (Boolean) -> Unit,
+    canCapture: Boolean,
+    requested: Boolean,
+    onAudio: () -> Unit,
     legacyMirror: Boolean,
     onLegacyMirror: (Boolean) -> Unit,
     onOpenBluetooth: () -> Unit,
@@ -1093,16 +1139,38 @@ private fun SoundScreen(
             OutlinedButton(onClick = onBack) { Text("Назад", fontSize = 16.sp) }
             Text("Звук", style = MaterialTheme.typography.headlineSmall)
         }
-        SettingRow("Приглушать телефон при трансляции (legacy/PCM)", muteAudio, onMuteAudio)
+        OutlinedButton(onClick = onAudio, enabled = canCapture, modifier = Modifier.fillMaxWidth()) {
+            Text(if (requested) "Остановить PCM" else "Передавать звук через PCM")
+        }
+        Text("Для car-UI на Android 10 и новее. Подключитесь и подтвердите захват. Некоторые приложения запрещают запись. Звук телефона может дублироваться.")
         Text("BT A2DP: ${if (a2dp) "подключён" else "не подключён"}", fontSize = 16.sp)
         OutlinedButton(onClick = onOpenBluetooth, modifier = Modifier.fillMaxWidth()) { Text("Открыть настройки Bluetooth", fontSize = 16.sp) }
-        SettingRow("PCM-режим (legacy, MediaProjection)", legacyMirror, onLegacyMirror)
-        Text("PCM-звук требует подтверждения захвата экрана при каждом запуске.", style = MaterialTheme.typography.bodySmall)
+        SettingRow("Зеркало экрана (устаревший режим)", legacyMirror, onLegacyMirror)
+    }
+}
+
+@Composable
+private fun BlackPhoneScreen(close: () -> Unit) {
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = close,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
+    ) {
+        val view = androidx.compose.ui.platform.LocalView.current
+        LaunchedEffect(view) {
+            val window = (view.parent as androidx.compose.ui.window.DialogWindowProvider).window
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            window.attributes = window.attributes.apply { screenBrightness = 0.01f }
+            androidx.core.view.WindowCompat.getInsetsController(window, view)
+                .hide(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+        }
+        Box(Modifier.fillMaxSize().background(Color.Black).clickable(onClickLabel = "Вернуться", onClick = close))
     }
 }
 
 @Composable
 private fun DisplayPowerScreen(
+    canBlank: Boolean,
+    onBlank: () -> Unit,
     dimScreen: Boolean,
     onDimScreen: (Boolean) -> Unit,
     forceLandscape: Boolean,
@@ -1121,6 +1189,8 @@ private fun DisplayPowerScreen(
             Text("Экран и питание", style = MaterialTheme.typography.headlineSmall)
         }
         SettingRow("Не гасить экран (bright wake lock)", dimScreen, onDimScreen)
+        OutlinedButton(onClick = onBlank, enabled = canBlank && dimScreen) { Text("Чёрный экран телефона") }
+        Text("Во время car-UI включите «Не гасить экран». Телефон останется разблокированным с минимальной яркостью. Коснитесь экрана для возврата.")
         SettingRow("Принудительный ландшафт", forceLandscape, onForceLandscape)
         OutlinedButton(onClick = onOpenBattery, modifier = Modifier.fillMaxWidth()) { Text("Открыть настройки батареи", fontSize = 16.sp) }
         OutlinedButton(onClick = onOpenShizuku, modifier = Modifier.fillMaxWidth()) { Text("Открыть Shizuku Manager", fontSize = 16.sp) }

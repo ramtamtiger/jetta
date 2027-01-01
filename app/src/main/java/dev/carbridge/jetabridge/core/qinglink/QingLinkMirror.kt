@@ -58,6 +58,55 @@ object QingLinkMirror {
     private var touchManager: TouchStreamManager? = null
     private var statusSink: ((String) -> Unit)? = null
 
+    // Never pass audio-only consent to createVirtualDisplay, even if isolation is lost.
+    private var audioProjection: MediaProjection? = null
+    val carAudioRequested: Boolean get() = audioProjection != null
+    val activeCarDisplay: Int
+        get() = if (mirroring && isolatedDisplayOwned && QingLinkClient.connected) SandboxIsolation.displayId else -1
+
+    fun attachCarAudio(token: MediaProjection, display: Int) {
+        if (display < 0 || display != activeCarDisplay) {
+            runCatching { token.stop() }
+            return
+        }
+        stopCarAudio()
+        audioProjection = token
+        runCatching {
+            token.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    if (audioProjection !== token) return
+                    audioProjection = null
+                    QingLinkAudio.stopCapture()
+                    trace("CAR_AUDIO_REVOKED display=$display")
+                }
+            }, main)
+            QingLinkAudio.startCapture(token)
+            trace("CAR_AUDIO_REQUEST display=$display")
+            main.postDelayed({
+                if (audioProjection === token && !QingLinkAudio.capturing) {
+                    trace("CAR_AUDIO_START_TIMEOUT")
+                    onCarAudioEnded(token)
+                }
+            }, 12_000L)
+        }.onFailure {
+            stopCarAudio()
+            trace("CAR_AUDIO_ERROR type=${it.javaClass.simpleName}")
+        }
+    }
+
+    internal fun onCarAudioEnded(token: MediaProjection) {
+        if (audioProjection !== token) return
+        stopCarAudio()
+        status("Захват PCM остановлен. Проверьте подключение и разрешения.")
+    }
+
+    fun stopCarAudio() {
+        val token = audioProjection ?: return
+        audioProjection = null
+        QingLinkAudio.stopCapture()
+        runCatching { token.stop() }
+    }
+
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -93,6 +142,10 @@ object QingLinkMirror {
 
     private val touchDownAt = HashMap<Int, Long>()
     private var touchWarned = false
+
+    private fun cameraEvent(event: String) {
+        trace("CAMERA_CONTEXT event=$event ${dev.carbridge.jetabridge.core.diagnostics.processSample()}")
+    }
 
     private fun trace(text: String) {
         Log.i(TAG, text)
@@ -156,7 +209,7 @@ object QingLinkMirror {
         val screenOn = runCatching { pm?.isScreenOn }.getOrNull()
         val powerSave = pm?.isPowerSaveMode
         trace("CAST_PAUSE stream=$streamId reason=${reason ?: "null"} interactive=$interactive screenOn=$screenOn powerSave=$powerSave")
-        trace("CAMERA_CONTEXT event=VIDEO_PAUSE reason=${reason ?: "null"} interactive=$interactive possibleCameraOrHuSwitch=true")
+        cameraEvent("VIDEO_PAUSE reason=${reason ?: "null"} interactive=$interactive possibleCameraOrHuSwitch=true")
             if (streamId != STREAM_ID) return
             // Match 0.7.3: pause only suspends the stream. Keep the isolated display and the
             // surface alive; keep castRequestedByHu/sawCastInit so resume does not depend on
@@ -168,7 +221,7 @@ object QingLinkMirror {
         }
 
     override fun onCastStart(streamId: Int) {
-        trace("CAMERA_CONTEXT event=VIDEO_START stream=$streamId")
+        cameraEvent("VIDEO_START stream=$streamId")
             trace("CAST_START stream=$streamId")
             if (streamId != STREAM_ID) return
             sawCastStart = true
@@ -188,7 +241,7 @@ object QingLinkMirror {
 
     override fun onCastStop(streamId: Int) {
         trace("CAST_STOP stream=$streamId mirroring=$mirroring isolated=$isolatedDisplayOwned")
-        trace("CAMERA_CONTEXT event=VIDEO_STOP stream=$streamId interactive=${appContext?.getSystemService(PowerManager::class.java)?.isInteractive}")
+        cameraEvent("VIDEO_STOP stream=$streamId interactive=${appContext?.getSystemService(PowerManager::class.java)?.isInteractive}")
             if (streamId != STREAM_ID) return
             val keepIsolated = isolatedDisplayOwned && SandboxIsolation.isActive()
             if (keepIsolated) {
@@ -677,6 +730,7 @@ object QingLinkMirror {
     }
 
     private fun releaseVirtualDisplay() {
+        stopCarAudio()
         trace("CAPTURE_RELEASE mirroring=$mirroring isolated=$isolatedDisplayOwned")
         stopSimpleSurface()
         runCatching { virtualDisplay?.release() }
@@ -690,7 +744,7 @@ object QingLinkMirror {
     }
 
     private fun releaseProjection(stopSystemProjection: Boolean) {
-        QingLinkAudio.stopCapture()
+        stopCarAudio()
         appContext?.let { AudioRouteMute.restore(it) }
         val p = projection
         val cb = projectionCallback

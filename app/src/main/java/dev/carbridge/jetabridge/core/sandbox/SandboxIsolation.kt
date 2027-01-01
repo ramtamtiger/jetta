@@ -66,14 +66,6 @@ object SandboxIsolation {
         val fullscreen: Boolean = false,
     )
 
-    private data class StackTask(
-        val rootTaskId: Int,
-        val taskId: Int,
-        val displayId: Int,
-        val component: String,
-        val bounds: Rect? = null,
-    )
-
     private const val WINDOWING_MODE_FREEFORM = 5
     private const val WINDOWING_MODE_MULTI_WINDOW = 6
     private const val RESIZE_MODE_FORCE_RESIZEABLE = 4
@@ -702,7 +694,8 @@ object SandboxIsolation {
         for (attempt in 1..12) {
             if (gen != sessionGen || displayId != id) return null
             Thread.sleep(500)
-            task = findTask(app.packageName, id)
+            task = findTask(app.packageName, id, checkHistory = attempt == 12)
+            if (gen != sessionGen || displayId != id) return null
             if (task != null) break
         }
         if (task == null) {
@@ -790,7 +783,8 @@ object SandboxIsolation {
         for (attempt in 1..10) {
             if (gen != sessionGen || displayId != display) return null
             Thread.sleep(500)
-            val task = findTask(pkg, display)
+            val task = findTask(pkg, display, checkHistory = attempt == 10)
+            if (gen != sessionGen || displayId != display) return null
             if (task != null) return task
         }
         return null
@@ -800,7 +794,8 @@ object SandboxIsolation {
         for (attempt in 1..5) {
             if (gen != sessionGen || displayId != display) return null
             Thread.sleep(220)
-            val task = findTask(pkg, display) ?: continue
+            val task = findTask(pkg, display, checkHistory = attempt == 5) ?: continue
+            if (gen != sessionGen || displayId != display) return null
             if (boundsMatch(task.bounds, bounds)) return task
         }
         return null
@@ -881,51 +876,20 @@ object SandboxIsolation {
         return parseStacks(out)
     }
 
-    private fun findTask(pkg: String, display: Int): StackTask? {
-        return listTasks()
+    private fun findTask(pkg: String, display: Int, checkHistory: Boolean = false): StackTask? {
+        val current = listTasks()
             .filter { it.displayId == display && it.component.startsWith("$pkg/") }
             .maxByOrNull { it.taskId }
-    }
+        if (current != null || !checkHistory) return current
 
-    private fun parseStacks(output: String): List<StackTask> {
-        val result = ArrayList<StackTask>()
-        var rootId = -1
-        var rootDisplay = -1
-        val rootRe = Regex("(?:RootTask|Stack|Task) id=(\\d+).*?displayId=(-?\\d+)")
-        val taskRe = Regex(
-            "taskId=(\\d+): ([^ ]+)(?: bounds=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\])?",
+        val dump = ShizukuSupport.exec(
+            "dumpsys activity activities | grep -E 'Display #|[*] Task[{]|[*] Hist '",
+            timeoutMs = 1500L,
         )
-        for (line in output.lineSequence()) {
-            val rm = rootRe.find(line)
-            if (rm != null) {
-                rootId = rm.groupValues[1].toIntOrNull() ?: -1
-                rootDisplay = rm.groupValues[2].toIntOrNull() ?: -1
-                continue
-            }
-            val tm = taskRe.find(line)
-            if (tm != null && rootDisplay >= 0) {
-                val g = tm.groupValues
-                val bounds = if (g[3].isNotEmpty()) {
-                    val l = g[3].toIntOrNull()
-                    val t = g[4].toIntOrNull()
-                    val r = g[5].toIntOrNull()
-                    val b = g[6].toIntOrNull()
-                    if (l != null && t != null && r != null && b != null) Rect(l, t, r, b) else null
-                } else {
-                    null
-                }
-                result.add(
-                    StackTask(
-                        rootTaskId = rootId,
-                        taskId = g[1].toIntOrNull() ?: continue,
-                        displayId = rootDisplay,
-                        component = g[2],
-                        bounds = bounds,
-                    ),
-                )
-            }
-        }
-        return result
+        val matches = parseStacks(dump?.second.orEmpty()).filter { it.component.startsWith("$pkg/") }
+        val match = matches.firstOrNull { it.displayId == display }
+        trace("CAR_ACTIVITY_HISTORY pkg=$pkg display=$display task=${match?.taskId} displays=${matches.map { it.displayId }.distinct()} exit=${dump?.first}")
+        return match
     }
 
     private fun hasError(output: String): Boolean =

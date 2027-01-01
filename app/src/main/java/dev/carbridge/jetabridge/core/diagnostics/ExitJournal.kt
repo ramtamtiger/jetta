@@ -24,6 +24,8 @@ object ExitJournal {
         val timestampMs: Long,
         val description: String?,
         val importance: Int,
+        val pssKiB: Long,
+        val rssKiB: Long,
         val trace: String?,
     )
 
@@ -54,6 +56,8 @@ object ExitJournal {
             timestampMs = record.timestamp,
             description = record.description,
             importance = record.importance,
+            pssKiB = record.pss,
+            rssKiB = record.rss,
             trace = trace,
         )
     }
@@ -75,6 +79,7 @@ object ExitJournal {
             append(exit.reasonLabel)
             append(" timeMs=")
             append(exit.timestampMs)
+            append(" importance=${exit.importance} pssKiB=${exit.pssKiB} rssKiB=${exit.rssKiB}")
             exit.description?.takeIf { it.isNotBlank() }?.let {
                 append(" detail=")
                 append(it.take(200))

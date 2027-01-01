@@ -71,7 +71,8 @@ class LinkService : LifecycleService() {
                     Diag.log.info(
                         "CameraContext",
                         "CAMERA_CONTEXT event=${i.action?.substringAfterLast('.')} interactive=${pm?.isInteractive} " +
-                            "keyguard=${km?.isKeyguardLocked} qingLinkSession=$qingLinkSessionActive",
+                            "keyguard=${km?.isKeyguardLocked} qingLinkSession=$qingLinkSessionActive " +
+                            dev.carbridge.jetabridge.core.diagnostics.processSample(),
                     )
                 }
             }
@@ -173,7 +174,7 @@ class LinkService : LifecycleService() {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(EXTRA_PROJECTION_TOKEN)
                 }
-                if (token != null) startQingLinkMirror(token)
+                if (token != null) startQingLinkMirror(token, intent.getIntExtra(EXTRA_PCM_DISPLAY, -1))
             }
             ACTION_STOP_QINGLINK_MIRROR -> {
                 dev.carbridge.jetabridge.core.qinglink.QingLinkClient.stopCasting()
@@ -315,7 +316,7 @@ class LinkService : LifecycleService() {
      * Creates the MediaProjection for the QingLink cast. The screen frame is not
      * encoded locally: it is mirrored into the Surface the QingLink SDK gives us.
      */
-    private fun startQingLinkMirror(projectionData: Intent) {
+    private fun startQingLinkMirror(projectionData: Intent, pcmDisplay: Int) {
         if (!promoteProjectionForeground("QINGLINK_MIRROR")) return
 
         val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -336,6 +337,10 @@ class LinkService : LifecycleService() {
             return
         }
         Diag.log.info(TAG, "QINGLINK_PROJECTION_ACQUIRED")
+        if (pcmDisplay >= 0) {
+            dev.carbridge.jetabridge.core.qinglink.QingLinkMirror.attachCarAudio(projection, pcmDisplay)
+            return
+        }
         dev.carbridge.jetabridge.core.qinglink.QingLinkClient.attachProjection(projection)
         Diag.log.info(TAG, "QINGLINK_PROJECTION_ATTACHED")
     }
@@ -518,11 +523,14 @@ class LinkService : LifecycleService() {
             start(context, Intent(context, LinkService::class.java).setAction(ACTION_STOP_MIRROR))
         }
 
-        fun startQingLinkMirror(context: Context, projectionData: Intent) {
+        private const val EXTRA_PCM_DISPLAY = "pcm_display"
+
+        fun startQingLinkMirror(context: Context, projectionData: Intent, pcmDisplay: Int = -1) {
             start(
                 context,
                 Intent(context, LinkService::class.java)
                     .setAction(ACTION_START_QINGLINK_MIRROR)
+                    .putExtra(EXTRA_PCM_DISPLAY, pcmDisplay)
                     .putExtra(EXTRA_PROJECTION_TOKEN, projectionData),
             )
         }

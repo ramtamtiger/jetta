@@ -40,9 +40,10 @@ object QingLinkAudio {
     private var appContext: Context? = null
     @Volatile private var ready = false
     @Volatile private var connected = false
-    @Volatile private var capturing = false
+    @Volatile var capturing = false
+        private set
     @Volatile private var pendingProjection: MediaProjection? = null
-    private var captureThread: Thread? = null
+    @Volatile private var captureThread: Thread? = null
     @Volatile private var mediaInitAck = CountDownLatch(1)
     private val started = AtomicBoolean(false)
 
@@ -97,11 +98,13 @@ object QingLinkAudio {
             manager = m
             val registered = m.registerListener(listener)
             Diag.log.info(TAG, "AUDIO_LISTENER registered=$registered")
+            maybeStart()
         }.onFailure { t ->
             Diag.log.warn(TAG, "AUDIO_INIT_FAILED ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
+    @Synchronized
     fun startCapture(projection: MediaProjection) {
         pendingProjection = projection
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
@@ -111,6 +114,7 @@ object QingLinkAudio {
         maybeStart()
     }
 
+    @Synchronized
     fun stopCapture() {
         pendingProjection = null
         capturing = false
@@ -120,6 +124,7 @@ object QingLinkAudio {
         if (managerCopy != null) runCatching { managerCopy.sendMediaPause() }
     }
 
+    @Synchronized
     private fun maybeStart() {
         if (!ready || !connected) return
         val projection = pendingProjection ?: return
@@ -136,15 +141,20 @@ object QingLinkAudio {
         val thread = Thread({
             var record: AudioRecord? = null
             try {
-                // sendMediaInit is async; wait for onMediaInitDone after issuing it.
-                mediaInitAck = CountDownLatch(1)
-                if (!m.sendMediaInit(SAMPLE_RATE, CHANNELS, 16)) {
-                    Diag.log.warn(TAG, "AUDIO_SEND INIT rejected")
-                }
-                val acknowledged = mediaInitAck.await(2, TimeUnit.SECONDS)
-                Diag.log.info(TAG, "AUDIO_INIT_ACK acknowledged=$acknowledged")
-                if (!m.sendMediaPlay()) {
+                val playing = startPcmChannel(
+                    initAndAwait = {
+                        if (Thread.currentThread() !== captureThread) throw InterruptedException()
+                        mediaInitAck = CountDownLatch(1)
+                        val accepted = m.sendMediaInit(SAMPLE_RATE, CHANNELS, 16)
+                        val acknowledged = accepted && mediaInitAck.await(2, TimeUnit.SECONDS)
+                        Diag.log.info(TAG, "AUDIO_INIT_ACK acknowledged=$acknowledged accepted=$accepted")
+                        acknowledged
+                    },
+                    play = { Thread.currentThread() === captureThread && m.sendMediaPlay() },
+                )
+                if (!playing) {
                     Diag.log.warn(TAG, "AUDIO_SEND PLAY rejected")
+                    return@Thread
                 }
 
                 val captureConfig = AudioPlaybackCaptureConfiguration.Builder(projection)
@@ -171,8 +181,12 @@ object QingLinkAudio {
                     Diag.log.warn(TAG, "AUDIO_RECORD_STATE state=${record.state}")
                     return@Thread
                 }
-                capturing = true
+                if (Thread.currentThread() !== captureThread) return@Thread
                 record.startRecording()
+                synchronized(this) {
+                    if (Thread.currentThread() !== captureThread) return@Thread
+                    capturing = true
+                }
                 Diag.log.info(
                     TAG,
                     "AUDIO_CAPTURE_START sampleRate=$SAMPLE_RATE channels=$CHANNELS encoding=pcm16",
@@ -191,12 +205,13 @@ object QingLinkAudio {
                 var pause3Logged = false
                 var pause6Logged = false
                 var lastStaleLog = 0L
-                while (capturing) {
+                while (capturing && Thread.currentThread() === captureThread) {
                     val read = record.read(buffer, 0, buffer.size)
                     if (read > 0) {
                         val now = System.currentTimeMillis()
 
                         // Spontaneous-pause diagnostics (silence after real audio was flowing).
+                        if (Thread.currentThread() !== captureThread) break
                         val peak = pcmPeak(buffer, read)
                         if (peak > SILENCE_PEAK) {
                             if (silentSince > 0L) {
@@ -307,6 +322,7 @@ object QingLinkAudio {
                     }
                 }
             } catch (t: Throwable) {
+                if (Thread.currentThread() !== captureThread) return@Thread
                 Diag.log.error(TAG, "AUDIO_ERROR ${t.javaClass.simpleName}: ${t.message}")
                 if (t !is InterruptedException) {
                     t.stackTraceToString().lineSequence().take(20).forEach { line ->
@@ -314,7 +330,15 @@ object QingLinkAudio {
                     }
                 }
             } finally {
-                capturing = false
+                synchronized(this) {
+                    if (Thread.currentThread() === captureThread) {
+                        capturing = false
+                        pendingProjection = null
+                        android.os.Handler(android.os.Looper.getMainLooper()).post {
+                            QingLinkMirror.onCarAudioEnded(projection)
+                        }
+                    }
+                }
                 runCatching { record?.stop() }
                 runCatching { record?.release() }
                 Diag.log.info(TAG, "AUDIO_CAPTURE_STOP")
