@@ -11,6 +11,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -19,11 +20,16 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.util.Base64
 import android.view.Surface
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.background
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -44,6 +50,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items as listItems
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
@@ -51,6 +58,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -63,6 +71,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -75,7 +84,9 @@ import dev.carbridge.jetabridge.core.mirror.MirrorTouchService
 import dev.carbridge.jetabridge.core.qinglink.QingLinkClient
 import dev.carbridge.jetabridge.core.qinglink.QingLinkMirror
 import dev.carbridge.jetabridge.core.qinglink.WifiTargetStore
+import dev.carbridge.jetabridge.core.bluetooth.BluetoothTriggerReceiver
 import dev.carbridge.jetabridge.core.sandbox.SandboxApp
+import dev.carbridge.jetabridge.core.sandbox.SandboxIsolation
 import dev.carbridge.jetabridge.core.sandbox.SandboxStore
 import dev.carbridge.jetabridge.core.sandbox.ShizukuSupport
 import rikka.shizuku.Shizuku
@@ -86,21 +97,38 @@ import java.io.ByteArrayOutputStream
 
 class SandboxActivity : ComponentActivity() {
     private var autoMirrorPending = false
+    private var mirrorConsentInFlight = false
     private var autoConnectReason = "startup"
     private var autoConnectAt = 0L
     private var autoConnectTimeoutLogged = false
+    private var startupAutoConnectAttempted = false
+    private var letterboxApplied: String? = null
+    /** Auto-reconnect bookkeeping for the 1.17.0 recovery loop. */
+    private var sawQingLinkConnection = false
+    private var nextReconnectAt = 0L
+    private var reconnectAttempts = 0
+    private var wifiEnableInFlight = false
+    /** Set by the red STOP button: blocks auto-reconnect and pending consent until a new Start. */
+    private var userStopped = false
+    /** True for the second SandboxActivity instance that runs on the isolated VirtualDisplay. */
+    private var virtualInstance = false
     private val autoMirrorHandler = Handler(Looper.getMainLooper())
     private val shizukuListener = Shizuku.OnRequestPermissionResultListener { requestCode, grantResult ->
         Diag.log.info("Sandbox", "SHIZUKU_PERMISSION request=$requestCode grant=$grantResult")
+        if (grantResult == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            applyShizukuLetterbox()
+        }
     }
 
     private val projectionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        mirrorConsentInFlight = false
         if (result.resultCode == android.app.Activity.RESULT_OK && result.data != null) {
             Diag.log.info("Sandbox", "MIRROR_CONSENT_OK")
             LinkService.startQingLinkMirror(applicationContext, result.data!!)
         } else {
+            autoMirrorPending = false
             Diag.log.warn("Sandbox", "MIRROR_CONSENT_DENIED resultCode=${result.resultCode}")
         }
     }
@@ -111,19 +139,89 @@ class SandboxActivity : ComponentActivity() {
         result.forEach { (permission, granted) ->
             Diag.log.info("Permissions", "PERMISSION_RESULT $permission=$granted")
         }
-        if (result.values.any { it }) maybeAutoConnect("startup")
+        if (result.values.any { it }) runCatching { maybeAutoConnect("startup") }
+            .onFailure { Diag.log.warn("Sandbox", "AUTO_CONNECT_START_ERROR ${it.javaClass.simpleName}: ${it.message}") }
     }
 
     private val autoMirrorCheck = object : Runnable {
         override fun run() {
-            if (autoMirrorPending && QingLinkClient.connected && !QingLinkClient.mirroring) {
+            if (autoMirrorPending && QingLinkClient.mirroring) autoMirrorPending = false
+            if (userStopped) {
                 autoMirrorPending = false
-                Diag.log.info(
-                    "Sandbox",
-                    "AUTO_CONNECT_RESULT reason=$autoConnectReason connected=true target=" +
-                        (WifiTargetStore.load(this@SandboxActivity)?.name ?: "?"),
+                nextReconnectAt = 0L
+                autoMirrorHandler.postDelayed(this, 500L)
+                return
+            }
+            val connectedNow = QingLinkClient.connected
+            val now = SystemClock.elapsedRealtime()
+            if (connectedNow) {
+                if (!sawQingLinkConnection) {
+                    Diag.log.info("Sandbox", "CONNECTION_OBSERVED connected=true")
+                }
+                sawQingLinkConnection = true
+                nextReconnectAt = 0L
+                reconnectAttempts = 0
+                wifiEnableInFlight = false
+            } else {
+                // An attempt is over (failed, timed out or was cancelled) when the QingLink
+                // client says it is no longer connecting. Only thereafter may a retry be armed:
+                // never restart Wi-Fi Direct while the previous 90 s discovery is still running.
+                val attemptEnded = autoMirrorPending && !wifiEnableInFlight &&
+                    !QingLinkClient.attemptInProgress && now - autoConnectAt > 3_000L
+                if (attemptEnded) {
+                    autoMirrorPending = false
+                    if (sawQingLinkConnection &&
+                        SandboxStore.autoConnect(this@SandboxActivity) &&
+                        reconnectAttempts < MAX_RECONNECT_ATTEMPTS
+                    ) {
+                        nextReconnectAt = now + RECONNECT_RETRY_MS
+                        Diag.log.info(
+                            "Sandbox",
+                            "RECONNECT_SCHEDULED afterMs=$RECONNECT_RETRY_MS attempts=$reconnectAttempts " +
+                                "status=${QingLinkClient.lastStatus}",
+                        )
+                    } else if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+                        nextReconnectAt = 0L
+                        Diag.log.info("Sandbox", "RECONNECT_GAVE_UP attempts=$reconnectAttempts")
+                    }
+                } else if (sawQingLinkConnection && !autoMirrorPending &&
+                    nextReconnectAt == 0L &&
+                    SandboxStore.autoConnect(this@SandboxActivity) &&
+                    reconnectAttempts < MAX_RECONNECT_ATTEMPTS
+                ) {
+                    // Connection was just lost (first retry after RECONNECT_DELAY_MS).
+                    nextReconnectAt = now + RECONNECT_DELAY_MS
+                    Diag.log.info("Sandbox", "RECONNECT_SCHEDULED afterMs=$RECONNECT_DELAY_MS attempts=0")
+                } else if (sawQingLinkConnection && !autoMirrorPending &&
+                    nextReconnectAt != 0L && now >= nextReconnectAt &&
+                    reconnectAttempts < MAX_RECONNECT_ATTEMPTS &&
+                    SandboxStore.autoConnect(this@SandboxActivity)
+                ) {
+                    reconnectAttempts += 1
+                    nextReconnectAt = 0L
+                    autoConnectAt = now
+                    Diag.log.info("Sandbox", "RECONNECT_ATTEMPT n=$reconnectAttempts")
+                    runCatching { maybeAutoConnect("reconnect") }
+                        .onFailure { Diag.log.warn("Sandbox", "RECONNECT_ERROR ${it.javaClass.simpleName}: ${it.message}") }
+                }
+            }
+            if (autoMirrorPending && QingLinkClient.connected && !QingLinkClient.mirroring) {
+                // Only ask for consent while this screen is actually in front; otherwise
+                // MainActivity (or the backgrounded app) would pop a second dialog or launch
+                // it from a paused activity.
+                val resumed = lifecycle.currentState.isAtLeast(
+                    androidx.lifecycle.Lifecycle.State.RESUMED,
                 )
-                launchMirrorConsent()
+                if (resumed && !mirrorConsentInFlight) {
+                    autoMirrorPending = false
+                    Diag.log.info(
+                        "Sandbox",
+                        "AUTO_CONNECT_RESULT reason=$autoConnectReason connected=true target=" +
+                            (WifiTargetStore.load(this@SandboxActivity)?.name ?: "?"),
+                    )
+                    runCatching { launchMirrorConsent() }
+                        .onFailure { Diag.log.warn("Sandbox", "MIRROR_CONSENT_ERROR ${it.message}") }
+                }
             } else if (autoMirrorPending && !autoConnectTimeoutLogged &&
                 SystemClock.elapsedRealtime() - autoConnectAt > 20_000L
             ) {
@@ -139,29 +237,81 @@ class SandboxActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-        Diag.log.info("Sandbox", "SANDBOX_MODE landscape=true")
-        Diag.log.info(
-            "Sandbox",
-            "SANDBOX_ORIENTATION=" + if (SandboxStore.forceLandscape(this)) "landscape" else "system",
-        )
+        virtualInstance = intent?.hasExtra(EXTRA_DISPLAY_ID) == true
+        // Phone UI is portrait (comfortable launcher); only the head-unit copy is landscape.
+        requestedOrientation = if (virtualInstance) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        Diag.log.info("Sandbox", "SANDBOX_INSTANCE virtual=$virtualInstance orientation=${if (virtualInstance) "landscape" else "portrait"}")
+        if (virtualInstance) {
+            // This instance is the launcher rendered on the isolated display for the head unit.
+            // No phone-side side effects (overlays, orientation, auto-connect).
+            setContent {
+                MaterialTheme(colorScheme = SandboxColors) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.background,
+                    ) {
+                        SandboxRoot(onVirtualDisplay = true)
+                    }
+                }
+            }
+            return
+        }
+        // Recovery migration for 1.15.0/1.15.1: the old forced-landscape preference could
+        // leave the activity portrait. From 1.15.3 the sandbox itself is landscape again.
+        val prefs = getSharedPreferences("sandbox_prefs", MODE_PRIVATE)
+        if (!prefs.getBoolean("recovery_1152", false)) {
+            SandboxStore.setForceLandscape(this, false)
+            if (prefs.getBoolean("orientation_saved", false)) restoreOrientationIfSaved()
+            prefs.edit().putBoolean("recovery_1152", true).apply()
+        }
+        // 1.16.2 migration: forced device-wide landscape is obsolete now that the phone
+        // sandbox is portrait and head-unit apps render on their own landscape display.
+        if (!prefs.getBoolean("migration_1162_portrait", false)) {
+            prefs.edit().putBoolean("migration_1162_portrait", true).apply()
+            if (SandboxStore.forceLandscape(this) || prefs.getBoolean("orientation_saved", false)) {
+                SandboxStore.setForceLandscape(this, false)
+                restoreOrientationIfSaved()
+                Diag.log.info("Sandbox", "ORIENTATION_MIGRATION_1162 forcedLandscape=false phone=portrait")
+            }
+        }
+        Diag.log.info("Sandbox", "SANDBOX_MODE phone=portrait headUnit=landscape")
         Diag.log.info("Sandbox", "SHIZUKU_AVAILABLE ${ShizukuSupport.isAvailable()}")
-        if (ShizukuSupport.isAvailable()) ShizukuSupport.addPermissionListener(shizukuListener)
+        Diag.log.info("Sandbox", "SHIZUKU_PERMISSION granted=${ShizukuSupport.hasPermission()}")
+        Diag.log.info("Sandbox", "ISOLATION_ENABLED ${SandboxStore.isolation(this)}")
+        if (ShizukuSupport.isAvailable()) {
+            ShizukuSupport.addPermissionListener(shizukuListener)
+            if (ShizukuSupport.hasPermission()) {
+                applyShizukuLetterbox()
+            } else {
+                Diag.log.info("Sandbox", "SHIZUKU_PERMISSION_REQUEST")
+                ShizukuSupport.requestPermission()
+            }
+        }
         MirrorTouchService.setSandboxOverlay(true)
-        applyForceLandscapeIfNeeded()
         requestRuntimePermissionsIfNeeded()
         autoMirrorHandler.post(autoMirrorCheck)
-        maybeAutoConnect(if (intent?.getBooleanExtra(EXTRA_BLUETOOTH_TRIGGER, false) == true) "bluetooth" else "startup")
         setContent {
             MaterialTheme(colorScheme = SandboxColors) {
-                SandboxRoot()
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background,
+                ) {
+                    SandboxRoot()
+                }
             }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        if (virtualInstance) return
+        setIntent(intent)
         if (intent.getBooleanExtra(EXTRA_BLUETOOTH_TRIGGER, false)) {
+            Diag.log.info("Sandbox", "BLUETOOTH_TRIGGER_INTENT connected=${QingLinkClient.connected}")
             maybeAutoConnect("bluetooth")
         }
     }
@@ -195,6 +345,7 @@ class SandboxActivity : ComponentActivity() {
     }
 
     fun maybeAutoConnect(reason: String) {
+        if (reason != "reconnect") userStopped = false
         val target = WifiTargetStore.load(this)
         if (target == null) {
             if (reason != "startup") {
@@ -206,11 +357,54 @@ class SandboxActivity : ComponentActivity() {
             Diag.log.info("Sandbox", "AUTO_CONNECT_SKIPPED reason=startup disabled=true")
             return
         }
-        if (QingLinkClient.connected) return
+        if (QingLinkClient.connected) {
+            if (reason == "bluetooth" && !QingLinkClient.mirroring) {
+                autoConnectReason = "bluetooth"
+                autoMirrorPending = true
+                Diag.log.info("Sandbox", "AUTO_CONNECT_ALREADY_CONNECTED reason=bluetooth mirrorRequested=true")
+            }
+            return
+        }
+        if (reason != "reconnect") {
+            reconnectAttempts = 0
+            nextReconnectAt = 0L
+        }
         autoConnectReason = reason
         autoConnectAt = SystemClock.elapsedRealtime()
         autoConnectTimeoutLogged = false
         autoMirrorPending = true
+        val wifi = getSystemService(WifiManager::class.java)
+        if (wifi != null && !wifi.isWifiEnabled && SandboxIsolation.isShizukuReady()) {
+            // After a drop HyperOS may leave Wi-Fi off. Turn it on through Shizuku and only
+            // then start Wi-Fi Direct discovery.
+            Diag.log.info("Sandbox", "AUTO_CONNECT_WIFI_OFF reason=$reason enabling=true")
+            wifiEnableInFlight = true
+            Thread({
+                val res = ShizukuSupport.exec("svc wifi enable")
+                var waited = 0
+                while (waited < 10_000 && !wifi.isWifiEnabled) {
+                    try {
+                        Thread.sleep(300)
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    }
+                    waited += 300
+                }
+                Diag.log.info(
+                    "Sandbox",
+                    "AUTO_CONNECT_WIFI_OFF_ENABLED exit=${res?.first} enabled=${wifi.isWifiEnabled} waitedMs=$waited",
+                )
+                autoMirrorHandler.post {
+                    wifiEnableInFlight = false
+                    if (!isFinishing && !QingLinkClient.connected) {
+                        autoConnectAt = SystemClock.elapsedRealtime()
+                        QingLinkClient.connectWifiDirectStored(this)
+                    }
+                }
+            }, "auto-enable-wifi").start()
+            return
+        }
+        wifiEnableInFlight = false
         Diag.log.info("Sandbox", "AUTO_CONNECT_START reason=$reason target=${target.name}")
         QingLinkClient.connectWifiDirectStored(this)
     }
@@ -229,6 +423,27 @@ class SandboxActivity : ComponentActivity() {
         launchMirrorConsent()
     }
 
+    /**
+     * 1.18.0 STOP button (Jetta Link 0.8.1 behaviour): stop the active connection/mirror and
+     * cancel every scheduled auto-reconnect or pending consent prompt.
+     */
+    fun stopConnectionFromUi() {
+        userStopped = true
+        autoMirrorPending = false
+        nextReconnectAt = 0L
+        reconnectAttempts = 0
+        autoConnectTimeoutLogged = true
+        Diag.log.info(
+            "Sandbox",
+            "USER_STOP requested connected=${QingLinkClient.connected} mirroring=${QingLinkClient.mirroring} " +
+                "attempt=${QingLinkClient.attemptInProgress}",
+        )
+        runCatching { QingLinkClient.disconnect() }
+            .onSuccess { Diag.log.info("Sandbox", "USER_STOP reconnectCancelled=true") }
+            .onFailure { Diag.log.warn("Sandbox", "USER_STOP_ERROR ${it.javaClass.simpleName}: ${it.message}") }
+        runCatching { MirrorTouchService.setSandboxOverlay(false) }
+    }
+
     private fun launchMirrorConsent() {
         if (!QingLinkClient.connected) {
             autoMirrorPending = true
@@ -240,23 +455,76 @@ class SandboxActivity : ComponentActivity() {
             QingLinkMirror.beginSimpleSurfaceTest()
             return
         }
+        // 1.19.0 car-UI is the main mode. In isolation mode the video is rendered by our own
+        // VirtualDisplay, so MediaProjection consent (and AudioRouteMute) is not needed.
+        val isolationEnabled = SandboxStore.isolation(this)
+        val shizukuReady = SandboxIsolation.isShizukuReady()
+        if (SandboxStore.legacyMirror(this)) {
+            Diag.log.info("Sandbox", "PROJECTION_LEGACY_REQUESTED isolation=$isolationEnabled shizuku=$shizukuReady")
+        } else if (isolationEnabled && shizukuReady) {
+            autoMirrorPending = false
+            Diag.log.info("Sandbox", "CAR_UI_START requested=true mode=isolation noProjection=true")
+            LinkService.startQingLinkIsolated(applicationContext)
+            return
+        } else {
+            autoMirrorPending = false
+            mirrorConsentInFlight = false
+            Diag.log.warn(
+                "Sandbox",
+                "CAR_UI_UNAVAILABLE isolation=$isolationEnabled shizuku=$shizukuReady legacy=false " +
+                    "hint=enable-isolation-shizuku-or-legacy-setting",
+            )
+            Toast.makeText(
+                this,
+                "Car-UI недоступен: включите изоляцию и Shizuku. Зеркало экрана — в настройках как устаревший режим.",
+                Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        if (mirrorConsentInFlight) {
+            Diag.log.info("Sandbox", "MIRROR_CONSENT_SKIP inFlight=true")
+            return
+        }
         Diag.log.info("Sandbox", "MIRROR_CONSENT_REQUEST")
         val manager = getSystemService(MediaProjectionManager::class.java)
-        projectionLauncher.launch(manager.createScreenCaptureIntent())
+        mirrorConsentInFlight = true
+        try {
+            projectionLauncher.launch(manager.createScreenCaptureIntent())
+        } catch (t: Throwable) {
+            mirrorConsentInFlight = false
+            throw t
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        if (virtualInstance) return
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         MirrorTouchService.setSandboxOverlay(true)
-        applyForceLandscapeIfNeeded()
+        applyShizukuLetterbox()
+        if (!startupAutoConnectAttempted) {
+            startupAutoConnectAttempted = true
+            runCatching {
+                maybeAutoConnect(
+                    if (intent?.getBooleanExtra(EXTRA_BLUETOOTH_TRIGGER, false) == true) "bluetooth" else "startup",
+                )
+            }.onFailure {
+                Diag.log.warn("Sandbox", "AUTO_CONNECT_START_ERROR ${it.javaClass.simpleName}: ${it.message}")
+            }
+        }
     }
 
     override fun onDestroy() {
-        if (isFinishing) {
+        if (virtualInstance) {
+            if (isFinishing) SandboxIsolation.onVirtualHomeDestroyed()
+            super.onDestroy()
+            return
+        }
+        if (!virtualInstance && isFinishing) {
             autoMirrorHandler.removeCallbacksAndMessages(null)
             autoMirrorPending = false
             ShizukuSupport.removePermissionListener(shizukuListener)
+            if (isFinishing) restoreShizukuLetterbox()
             MirrorTouchService.setSandboxOverlay(false)
             restoreOrientationIfSaved()
         }
@@ -265,6 +533,28 @@ class SandboxActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_BLUETOOTH_TRIGGER = "bluetooth_trigger"
+        const val EXTRA_DISPLAY_ID = "virtual_display_id"
+        private const val RECONNECT_DELAY_MS = 8_000L
+        private const val RECONNECT_RETRY_MS = 20_000L
+        private const val MAX_RECONNECT_ATTEMPTS = 6
+    }
+
+    /** Called from settings when the Bluetooth trigger is enabled. */
+    fun requestBluetoothPermissions() {
+        val missing = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 31 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.isNotEmpty()) permissionLauncher.launch(missing.toTypedArray())
     }
 
     fun applyForceLandscapeIfNeeded() {
@@ -294,6 +584,51 @@ class SandboxActivity : ComponentActivity() {
         }.onFailure { Diag.log.warn("Sandbox", "SANDBOX_ORIENTATION_ERROR ${it.message}") }
     }
 
+    fun applyShizukuLetterbox() {
+        if (!ShizukuSupport.isAvailable() || !ShizukuSupport.hasPermission()) {
+            Diag.log.info("Sandbox", "SHIZUKU_LETTERBOX_WAIT permission=false")
+            return
+        }
+        val target = "0.0"
+        if (letterboxApplied == target) return
+        Thread({
+            // Modern AOSP (Android 15+) uses multiplier 0..1 for the window center:
+            // 0.0 = pinned to the left edge, 0.5 = centered. Older "--position" is not valid.
+            val result = ShizukuSupport.exec("wm set-letterbox-style --horizontalPositionMultiplier $target")
+            val output = result?.second.orEmpty().replace('\n', ' ')
+            val ok = result != null && result.first == 0 &&
+                !output.contains("Error", ignoreCase = true) &&
+                !output.contains("Exception", ignoreCase = true)
+            if (ok) {
+                letterboxApplied = target
+                Diag.log.info(
+                    "Sandbox",
+                    "SHIZUKU_LETTERBOX_APPLIED horizontalPositionMultiplier=$target exit=${result?.first} output=${output.take(160)}",
+                )
+            } else {
+                Diag.log.warn(
+                    "Sandbox",
+                    "SHIZUKU_LETTERBOX_FAILED horizontalPositionMultiplier=$target exit=${result?.first} output=${output.take(300)}",
+                )
+            }
+        }, "shizuku-letterbox").start()
+    }
+
+    fun restoreShizukuLetterbox() {
+        if (!ShizukuSupport.isAvailable() || !ShizukuSupport.hasPermission()) return
+        Thread({
+            val result = ShizukuSupport.exec("wm set-letterbox-style --horizontalPositionMultiplier 0.5")
+            val output = result?.second.orEmpty().replace('\n', ' ')
+            val ok = result != null && result.first == 0 &&
+                !output.contains("Error", ignoreCase = true) &&
+                !output.contains("Exception", ignoreCase = true)
+            Diag.log.info(
+                "Sandbox",
+                "SHIZUKU_LETTERBOX_RESTORED ok=$ok exit=${result?.first} output=${output.take(160)}",
+            )
+        }, "shizuku-letterbox-restore").start()
+    }
+
     fun restoreOrientationIfSaved() {
         val prefs = getSharedPreferences("sandbox_prefs", MODE_PRIVATE)
         if (!prefs.getBoolean("orientation_saved", false)) return
@@ -318,11 +653,14 @@ private val SandboxColors = darkColorScheme(
 )
 
 @Composable
-private fun SandboxRoot() {
+private fun SandboxRoot(onVirtualDisplay: Boolean = false) {
     val context = LocalContext.current
     val activity = context as? SandboxActivity
     var showPicker by remember { mutableStateOf(false) }
+    var showFace by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var showSound by remember { mutableStateOf(false) }
+    var showDisplay by remember { mutableStateOf(false) }
     var apps by remember { mutableStateOf(SandboxStore.load(context)) }
     var installed by remember { mutableStateOf<List<SandboxApp>>(emptyList()) }
     var filter by remember { mutableStateOf("") }
@@ -331,6 +669,26 @@ private fun SandboxRoot() {
     var muteAudio by remember { mutableStateOf(SandboxStore.muteAudio(context)) }
     var dimScreen by remember { mutableStateOf(SandboxStore.dimScreen(context)) }
     var isolation by remember { mutableStateOf(SandboxStore.isolation(context)) }
+    var legacyMirror by remember { mutableStateOf(SandboxStore.legacyMirror(context)) }
+    var navOnLeft by remember { mutableStateOf(SandboxStore.navOnLeft(context)) }
+    var navFraction by remember { mutableStateOf(SandboxStore.navWidthFraction(context)) }
+    var btTrigger by remember { mutableStateOf(SandboxStore.bluetoothTrigger(context)) }
+    var btMac by remember { mutableStateOf(SandboxStore.bluetoothDeviceMac(context)) }
+    var btName by remember { mutableStateOf(SandboxStore.bluetoothDeviceName(context)) }
+    var btDevices by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
+    val isolationActive by produceState(initialValue = SandboxIsolation.isActive()) {
+        while (true) {
+            value = SandboxIsolation.isActive()
+            delay(500)
+        }
+    }
+
+    LaunchedEffect(showSettings) {
+        while (showSettings) {
+            btDevices = withContext(Dispatchers.IO) { loadBondedBluetoothDevices(context) }
+            delay(1500)
+        }
+    }
     val shizukuAvailable by produceState(initialValue = ShizukuSupport.isAvailable()) {
         while (true) {
             value = ShizukuSupport.isAvailable()
@@ -349,6 +707,14 @@ private fun SandboxRoot() {
             delay(500)
         }
     }
+    val sessionBusy by produceState(
+        initialValue = QingLinkClient.connected || QingLinkClient.mirroring || QingLinkClient.attemptInProgress,
+    ) {
+        while (true) {
+            value = QingLinkClient.connected || QingLinkClient.mirroring || QingLinkClient.attemptInProgress
+            delay(400)
+        }
+    }
     val touchEnabled by produceState(initialValue = MirrorTouchService.isEnabled) {
         while (true) {
             value = MirrorTouchService.isEnabled
@@ -358,6 +724,14 @@ private fun SandboxRoot() {
     var status by remember { mutableStateOf<String?>(null) }
 
     fun launch(app: SandboxApp) {
+        if (SandboxIsolation.launch(context, app)) {
+            Diag.log.info("Sandbox", "SANDBOX_LAUNCH_ISOLATED_OK pkg=${app.packageName} display=${SandboxIsolation.displayId}")
+            status = "Открыто на экране ГУ: ${app.label}"
+            return
+        }
+        if (SandboxStore.isolation(context)) {
+            Diag.log.warn("Sandbox", "SANDBOX_LAUNCH_FALLBACK pkg=${app.packageName} display=${SandboxIsolation.displayId} ready=${SandboxIsolation.isShizukuReady()}")
+        }
         val intent = context.packageManager.getLaunchIntentForPackage(app.packageName)
         if (intent == null) {
             Diag.log.warn("Sandbox", "SANDBOX_LAUNCH_FAILED pkg=${app.packageName} no-launch-intent")
@@ -398,6 +772,7 @@ private fun SandboxRoot() {
             activity?.restoreOrientationIfSaved()
             Diag.log.info("Sandbox", "SANDBOX_ORIENTATION=system")
         }
+        activity?.applyShizukuLetterbox()
     }
 
     LaunchedEffect(showPicker) {
@@ -406,13 +781,18 @@ private fun SandboxRoot() {
         }
     }
 
-    if (showSettings) {
+    if (showFace) {
+        CarFacePreview(onBack = { showFace = false })
+    } else if (showSettings) {
         SandboxSettingsScreen(
             autoConnect = autoConnect,
             muteAudio = muteAudio,
             dimScreen = dimScreen,
             forceLandscape = forceLandscape,
             isolation = isolation,
+            legacyMirror = legacyMirror,
+            navOnLeft = navOnLeft,
+            navFraction = navFraction,
             shizukuAvailable = shizukuAvailable,
             shizukuGranted = shizukuGranted,
             onAutoConnect = {
@@ -432,10 +812,41 @@ private fun SandboxRoot() {
             onIsolation = {
                 isolation = it
                 SandboxStore.setIsolation(context, it)
+                if (it) {
+                    legacyMirror = false
+                    SandboxStore.setLegacyMirror(context, false)
+                }
+                Diag.log.info(
+                    "Sandbox",
+                    "ISOLATION_SET enabled=$it shizukuAvailable=$shizukuAvailable shizukuGranted=$shizukuGranted displayId=${SandboxIsolation.displayId}",
+                )
                 if (it && (!shizukuAvailable || !shizukuGranted)) {
                     status = "Для изоляции нужен Shizuku с разрешением; приложения пока запускаются на основном экране."
                 }
             },
+            onLegacyMirror = { enabled ->
+                legacyMirror = enabled
+                SandboxStore.setLegacyMirror(context, enabled)
+                // Legacy mirror and car-UI isolation are mutually exclusive.
+                isolation = !enabled
+                SandboxStore.setIsolation(context, !enabled)
+                Diag.log.info(
+                    "Sandbox",
+                    if (enabled) "PROJECTION_LEGACY_REQUESTED setting=enabled warning=media-projection-consent-required"
+                    else "CAR_UI_MODE selected=true legacy=false",
+                )
+            },
+            onNavOnLeft = { enabled ->
+                navOnLeft = enabled
+                SandboxStore.setNavOnLeft(context, enabled)
+                Diag.log.info("Sandbox", "CAR_LAYOUT nav=2/3 side=${if (enabled) "left" else "right"} second=1/3")
+            },
+            onNavFraction = { value ->
+                navFraction = value
+                SandboxStore.setNavWidthFraction(context, value)
+                Diag.log.info("Sandbox", "CAR_LAYOUT_NAV_WIDTH fraction=${"%.2f".format(value)}")
+            },
+            onCloseApps = { SandboxIsolation.closeAllSlots(context) },
             onShizuku = {
                 if (!shizukuAvailable) {
                     ShizukuSupport.openManager(context)
@@ -444,6 +855,30 @@ private fun SandboxRoot() {
                 } else {
                     ShizukuSupport.openManager(context)
                 }
+            },
+            bluetoothTrigger = btTrigger,
+            bluetoothMac = btMac,
+            bluetoothName = btName,
+            bluetoothDevices = btDevices,
+            onBluetoothTrigger = { enabled ->
+                btTrigger = enabled
+                SandboxStore.setBluetoothTrigger(context, enabled)
+                Diag.log.info("Bluetooth", "BLUETOOTH_TRIGGER_SET enabled=$enabled")
+                if (enabled) activity?.requestBluetoothPermissions()
+            },
+            onSelectBluetoothDevice = { mac, name ->
+                btMac = mac
+                btName = name
+                btTrigger = true
+                SandboxStore.setBluetoothDevice(context, mac, name)
+                // Selecting the head unit also arms the trigger: one less non-obvious switch.
+                SandboxStore.setBluetoothTrigger(context, true)
+                Diag.log.info("Bluetooth", "BLUETOOTH_DEVICE_SELECTED name=$name mac=$mac")
+                Diag.log.info("Bluetooth", "BLUETOOTH_TRIGGER_SET enabled=true reason=device-selected mac=$mac")
+                activity?.requestBluetoothPermissions()
+            },
+            onTestBluetooth = {
+                BluetoothTriggerReceiver.triggerNow(context, btName.ifBlank { "test" }, "test-button")
             },
             onBack = { showSettings = false },
         )
@@ -467,23 +902,228 @@ private fun SandboxRoot() {
             onBack = { showPicker = false },
             onDone = { showPicker = false },
         )
-    } else {
-        SandboxScreen(
-            apps = apps,
-            status = status,
-            touchEnabled = touchEnabled,
-            forceLandscape = forceLandscape,
-            mirroring = mirroring,
-            onLaunch = { launch(it) },
-            onOpenPicker = { showPicker = true },
-            onOpenSettings = { showSettings = true },
-            onMirror = { activity?.requestMirrorFromUi() },
-            onOpenAccessibility = {
-                context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+    } else if (showSound) {
+        SoundScreen(
+            muteAudio = muteAudio,
+            onMuteAudio = { muteAudio = it; SandboxStore.setMuteAudio(context, it) },
+            legacyMirror = legacyMirror,
+            onLegacyMirror = { enabled ->
+                legacyMirror = enabled
+                SandboxStore.setLegacyMirror(context, enabled)
+                isolation = !enabled
+                SandboxStore.setIsolation(context, !enabled)
             },
-            onToggleForceLandscape = { toggleForceLandscape(it) },
-            onBack = { (context as? SandboxActivity)?.finish() },
+            onOpenBluetooth = { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) },
+            onBack = { showSound = false },
         )
+    } else if (showDisplay) {
+        DisplayPowerScreen(
+            dimScreen = dimScreen,
+            onDimScreen = { dimScreen = it; SandboxStore.setDimScreen(context, it); LinkService.refreshPowerPolicy(context) },
+            forceLandscape = forceLandscape,
+            onForceLandscape = { toggleForceLandscape(it) },
+            onOpenBattery = { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) },
+            onOpenShizuku = { ShizukuSupport.openManager(context) },
+            onBack = { showDisplay = false },
+        )
+    } else {
+        val isConnected = QingLinkClient.connected
+        val isBusy = QingLinkClient.attemptInProgress
+        val hasError = !isConnected && !isBusy && (status?.contains("Не удалось", true) == true || status?.contains("ошиб", true) == true)
+        JettaLogoHome(
+            connected = isConnected,
+            attemptInProgress = isBusy,
+            error = hasError,
+            shizukuOk = shizukuAvailable && shizukuGranted,
+            a2dp = dev.carbridge.jetabridge.core.audio.BluetoothAudioRoute.bluetoothConnected(context),
+            appsCount = apps.size,
+            onLetter = { letter, action ->
+                Diag.log.info("UI", "UI_LETTER_TAP letter=$letter action=$action")
+                when (action) {
+                    "connect" -> if (isBusy || isConnected || mirroring) activity?.stopConnectionFromUi() else activity?.requestMirrorFromUi()
+                    "apps" -> { Diag.log.info("UI", "UI_SCREEN_OPEN name=apps"); showPicker = true }
+                    "settings" -> { Diag.log.info("UI", "UI_SCREEN_OPEN name=settings"); showSettings = true }
+                    "sound" -> { Diag.log.info("UI", "UI_SCREEN_OPEN name=sound"); showSound = true }
+                    "display" -> { Diag.log.info("UI", "UI_SCREEN_OPEN name=display"); showDisplay = true }
+                }
+            },
+            onQr = { context.startActivity(Intent(context, QrScanActivity::class.java)) },
+            onDiagnostics = {
+                val f = runCatching {
+                    dev.carbridge.jetabridge.core.diagnostics.DiagnosticsExporter.export(context, dev.carbridge.jetabridge.BuildConfig.VERSION_NAME)
+                }.getOrNull()
+                Toast.makeText(context, f?.let { "Журнал: ${it.name}" } ?: "Не удалось экспортировать журнал", Toast.LENGTH_LONG).show()
+            },
+        )
+    }
+}
+
+@Composable
+private fun StatusDot(label: String, active: Boolean, activeColor: Color, idleColor: Color = Color(0xFF586A86)) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Box(
+            modifier = Modifier
+                .size(11.dp)
+                .background(if (active) activeColor else idleColor, androidx.compose.foundation.shape.CircleShape),
+        )
+        Text(label, color = Color(0xFF93A7CC), fontSize = 10.sp)
+    }
+}
+
+@Composable
+private fun JettaLogoHome(
+    connected: Boolean,
+    attemptInProgress: Boolean,
+    error: Boolean,
+    shizukuOk: Boolean,
+    a2dp: Boolean,
+    appsCount: Int,
+    onLetter: (String, String) -> Unit,
+    onQr: () -> Unit,
+    onDiagnostics: () -> Unit,
+) {
+    val bg by animateColorAsState(
+        when {
+            error -> Color(0xFF2B0E0E)
+            connected -> Color.White
+            attemptInProgress -> Color(0xFF0E1A2B)
+            else -> Color(0xFF0E1626)
+        },
+        label = "logo-bg",
+    )
+    val fg = if (connected && !error && !attemptInProgress) Color(0xFF1D2838) else Color(0xFF93A7CC)
+    val letterColor = when {
+        error -> Color(0xFFE57373)
+        connected -> Color(0xFFB0B8C0)
+        attemptInProgress -> Color(0xFF4FC3F7)
+        else -> Color(0xFF8A8F98)
+    }
+    val letters = listOf("J" to "connect", "E" to "apps", "T" to "settings", "T" to "sound", "A" to "display")
+    LaunchedEffect(connected, attemptInProgress, error) {
+        Diag.log.info("UI", "UI_STATUS_STATE connected=$connected attempt=$attemptInProgress error=$error")
+    }
+    Box(modifier = Modifier.fillMaxSize().background(bg)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(horizontal = 6.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "QR",
+                color = fg,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.clickable(onClick = onQr).padding(12.dp),
+            )
+            Text(
+                "Диагностика",
+                color = fg,
+                style = MaterialTheme.typography.labelLarge,
+                modifier = Modifier.clickable(onClick = onDiagnostics).padding(12.dp),
+            )
+        }
+        Column(
+            modifier = Modifier.align(Alignment.Center),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(0.dp),
+        ) {
+            letters.forEach { (letter, action) ->
+                Box(
+                    modifier = Modifier
+                        .width(120.dp)
+                        .height(64.dp)
+                        .clickable { onLetter(letter, action) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    if (connected && !error) {
+                        Text(
+                            text = letter,
+                            style = androidx.compose.ui.text.TextStyle(
+                                brush = androidx.compose.ui.graphics.Brush.linearGradient(
+                                    listOf(Color(0xFFE8EDF2), Color(0xFF8F9AA6), Color(0xFFD7DEE6)),
+                                ),
+                                fontSize = 52.sp,
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            ),
+                        )
+                    } else {
+                        Text(
+                            text = letter,
+                            color = letterColor,
+                            fontSize = 52.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.padding(top = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(22.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot("Wi-Fi", connected || attemptInProgress, if (connected) Color(0xFF34D399) else Color(0xFF4FC3F7))
+                StatusDot("Shizuku", shizukuOk, Color(0xFF34D399))
+                StatusDot("BT A2DP", a2dp, Color(0xFF34D399))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SoundScreen(
+    muteAudio: Boolean,
+    onMuteAudio: (Boolean) -> Unit,
+    legacyMirror: Boolean,
+    onLegacyMirror: (Boolean) -> Unit,
+    onOpenBluetooth: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val ctx = LocalContext.current
+    val a2dp by produceState(initialValue = dev.carbridge.jetabridge.core.audio.BluetoothAudioRoute.bluetoothConnected(ctx)) {
+        while (true) {
+            value = dev.carbridge.jetabridge.core.audio.BluetoothAudioRoute.bluetoothConnected(ctx)
+            delay(1000)
+        }
+    }
+    LaunchedEffect(Unit) { Diag.log.info("UI", "UI_SCREEN_OPEN name=sound") }
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = onBack) { Text("Назад", fontSize = 16.sp) }
+            Text("Звук", style = MaterialTheme.typography.headlineSmall)
+        }
+        SettingRow("Приглушать телефон при трансляции (legacy/PCM)", muteAudio, onMuteAudio)
+        Text("BT A2DP: ${if (a2dp) "подключён" else "не подключён"}", fontSize = 16.sp)
+        OutlinedButton(onClick = onOpenBluetooth, modifier = Modifier.fillMaxWidth()) { Text("Открыть настройки Bluetooth", fontSize = 16.sp) }
+        SettingRow("PCM-режим (legacy, MediaProjection)", legacyMirror, onLegacyMirror)
+        Text("PCM-звук требует подтверждения захвата экрана при каждом запуске.", style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun DisplayPowerScreen(
+    dimScreen: Boolean,
+    onDimScreen: (Boolean) -> Unit,
+    forceLandscape: Boolean,
+    onForceLandscape: (Boolean) -> Unit,
+    onOpenBattery: () -> Unit,
+    onOpenShizuku: () -> Unit,
+    onBack: () -> Unit,
+) {
+    LaunchedEffect(Unit) { Diag.log.info("UI", "UI_SCREEN_OPEN name=display") }
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(onClick = onBack) { Text("Назад", fontSize = 16.sp) }
+            Text("Экран и питание", style = MaterialTheme.typography.headlineSmall)
+        }
+        SettingRow("Не гасить экран (bright wake lock)", dimScreen, onDimScreen)
+        SettingRow("Принудительный ландшафт", forceLandscape, onForceLandscape)
+        OutlinedButton(onClick = onOpenBattery, modifier = Modifier.fillMaxWidth()) { Text("Открыть настройки батареи", fontSize = 16.sp) }
+        OutlinedButton(onClick = onOpenShizuku, modifier = Modifier.fillMaxWidth()) { Text("Открыть Shizuku Manager", fontSize = 16.sp) }
     }
 }
 
@@ -506,6 +1146,27 @@ private fun loadInstalledApps(context: android.content.Context): List<SandboxApp
     }.sortedBy { it.label.lowercase() }
 }
 
+private fun loadBondedBluetoothDevices(context: android.content.Context): List<Pair<String, String>> {
+    if (Build.VERSION.SDK_INT >= 31 &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) !=
+        PackageManager.PERMISSION_GRANTED
+    ) {
+        return emptyList()
+    }
+    return runCatching {
+        val bm = context.getSystemService(android.bluetooth.BluetoothManager::class.java)
+        val adapter = bm?.adapter
+        adapter?.bondedDevices.orEmpty()
+            .map { device ->
+                val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: "Без имени"
+                name to device.address
+            }
+            .sortedBy { it.first.lowercase() }
+    }.onFailure {
+        Diag.log.warn("Bluetooth", "BT_BONDED_LIST_ERROR ${it.javaClass.simpleName}: ${it.message}")
+    }.getOrDefault(emptyList())
+}
+
 @Composable
 private fun SandboxScreen(
     apps: List<SandboxApp>,
@@ -513,10 +1174,14 @@ private fun SandboxScreen(
     touchEnabled: Boolean,
     forceLandscape: Boolean,
     mirroring: Boolean,
+    busy: Boolean,
+    onVirtualDisplay: Boolean = false,
     onLaunch: (SandboxApp) -> Unit,
     onOpenPicker: () -> Unit,
+    onOpenFace: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onMirror: () -> Unit,
+    onStop: () -> Unit,
     onOpenAccessibility: () -> Unit,
     onToggleForceLandscape: (Boolean) -> Unit,
     onBack: () -> Unit,
@@ -525,69 +1190,54 @@ private fun SandboxScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(if (onVirtualDisplay) 14.dp else 12.dp),
+        verticalArrangement = Arrangement.spacedBy(if (onVirtualDisplay) 10.dp else 8.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                "Песочница",
-                style = MaterialTheme.typography.headlineSmall,
-                modifier = Modifier.weight(1f),
-            )
-            OutlinedButton(onClick = onOpenSettings) { Text("Настройки") }
-            OutlinedButton(onClick = onMirror) {
-                Text(if (mirroring) "Остановить зеркало" else "Зеркало экрана")
+            Text("Jetta Play", style = MaterialTheme.typography.headlineMedium, modifier = Modifier.weight(1f))
+            if (!onVirtualDisplay) {
+                OutlinedButton(onClick = onOpenSettings) { Text("Настройки") }
             }
-            OutlinedButton(
-                onClick = { context.startActivity(Intent(context, QrScanActivity::class.java)) },
-            ) { Text("QR") }
-            OutlinedButton(onClick = onOpenPicker) { Text("Выбрать приложения") }
-            OutlinedButton(onClick = onBack) { Text("Закрыть") }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                "Служба тача: " + if (touchEnabled) "включена" else "выключена",
-                style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.weight(1f),
-            )
-            if (!touchEnabled) {
-                OutlinedButton(onClick = onOpenAccessibility) {
-                    Text("Включить службу тача")
-                }
+        if (!onVirtualDisplay) {
+            Button(onClick = onMirror, modifier = Modifier.fillMaxWidth()) {
+                Text(if (mirroring) "Остановить зеркало" else "Начать")
             }
-            Text("Принудительный ландшафт", style = MaterialTheme.typography.bodySmall)
-            Switch(checked = forceLandscape, onCheckedChange = onToggleForceLandscape)
-        }
-        if (!touchEnabled) {
-            Text(
-                "Настройки → Специальные возможности → Jetta Bridge · тач зеркала → включить",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
-        if (!forceLandscape) {
-            Text(
-                "Портретные приложения могут отображаться с полями. Включите принудительный ландшафт, если нужно.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
+            Button(
+                onClick = onStop,
+                enabled = busy,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color(0xFFC62828),
+                    contentColor = Color.White,
+                    disabledContainerColor = Color(0xFFE7B8B3),
+                    disabledContentColor = Color(0xFFFFF4F2),
+                ),
+            ) { Text("СТОП") }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Приложения", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                OutlinedButton(onClick = onOpenPicker) { Text("＋ Добавить") }
+            }
+        } // !onVirtualDisplay
         status?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (apps.isEmpty()) {
             Text(
-                "Пока пусто. Нажмите «Выбрать приложения» и отметьте нужные.",
+                "Добавьте приложения, которые должны быть на экране магнитолы.",
                 style = MaterialTheme.typography.bodyMedium,
             )
         } else {
             LazyVerticalGrid(
-                columns = GridCells.Adaptive(minSize = 120.dp),
-                modifier = Modifier.fillMaxSize(),
+                columns = GridCells.Adaptive(minSize = 112.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
@@ -613,6 +1263,87 @@ private fun SandboxScreen(
     }
 }
 
+/** 0.8.5-inspired background work: battery exemption + Shizuku whitelist. */
+@Composable
+private fun ShortcutCycleRows() {
+    val ctx = LocalContext.current
+    val apps = remember { SandboxStore.load(ctx) }
+    var version by remember { mutableStateOf(0) }
+    val slots = listOf("nav" to "Навигация", "music" to "Музыка", "phone" to "Телефон", "radio" to "Радио")
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text("Кнопки оболочки", style = MaterialTheme.typography.titleSmall)
+        if (apps.isEmpty()) {
+            Text("Сначала добавьте приложения", style = MaterialTheme.typography.bodySmall)
+        }
+        slots.forEach { (slot, title) ->
+            // Read version so recomposition picks up the newly assigned package.
+            val tick = version
+            val current = SandboxStore.shortcutApp(ctx, slot)
+            val label = apps.firstOrNull { it.packageName == current }?.label ?: current ?: "не назначено"
+            OutlinedButton(
+                onClick = {
+                    if (apps.isNotEmpty()) {
+                        val choices = apps.map { it.packageName } + ""
+                        val idx = choices.indexOf(current ?: "")
+                        val next = choices[(idx + 1) % choices.size]
+                        SandboxStore.setShortcutApp(ctx, slot, next.ifBlank { null })
+                        version += 1
+                        Diag.log.info("Sandbox", "CAR_SHORTCUT_ASSIGN shortcut=$slot pkg=${next.ifBlank { "none" }} tick=$tick")
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("$title: $label") }
+        }
+    }
+}
+
+/** 0.8.5-inspired background work: battery exemption + Shizuku whitelist. */
+private fun requestBackgroundExemption(context: Context) {
+    val pkg = context.packageName
+    val power = context.getSystemService(android.os.PowerManager::class.java)
+    Diag.log.info("Sandbox", "BATTERY_EXEMPT before=${power?.isIgnoringBatteryOptimizations(pkg)} pkg=$pkg")
+    runCatching {
+        val r1 = ShizukuSupport.exec("cmd deviceidle whitelist +$pkg")
+        Diag.log.info("Sandbox", "BACKGROUND_WHITELIST_CMD exit=${r1?.first} output=${r1?.second?.replace('\n', ' ')?.take(100)}")
+        val r2 = ShizukuSupport.exec("appops set $pkg RUN_ANY_IN_BACKGROUND allow")
+        Diag.log.info("Sandbox", "BACKGROUND_APPOPS_CMD exit=${r2?.first} output=${r2?.second?.replace('\n', ' ')?.take(100)}")
+    }
+    val request = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$pkg"))
+    runCatching { context.startActivity(request.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+        .onFailure {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    Diag.log.info("Sandbox", "BATTERY_EXEMPT_REQUEST shown=true pkg=$pkg")
+}
+
+@Composable
+private fun CarFacePreview(onBack: () -> Unit) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Button(onClick = onBack) { Text("Назад") }
+            Text("Jetta Face", style = MaterialTheme.typography.titleMedium)
+        }
+        AndroidView(
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.allowFileAccess = true
+                    webViewClient = WebViewClient()
+                    loadUrl("file:///android_asset/jetta_face.html")
+                }
+            },
+            modifier = Modifier.fillMaxWidth().weight(1f),
+        )
+    }
+}
+
 @Composable
 private fun SandboxSettingsScreen(
     autoConnect: Boolean,
@@ -620,6 +1351,9 @@ private fun SandboxSettingsScreen(
     dimScreen: Boolean,
     forceLandscape: Boolean,
     isolation: Boolean,
+    legacyMirror: Boolean,
+    navOnLeft: Boolean,
+    navFraction: Float,
     shizukuAvailable: Boolean,
     shizukuGranted: Boolean,
     onAutoConnect: (Boolean) -> Unit,
@@ -627,7 +1361,18 @@ private fun SandboxSettingsScreen(
     onDimScreen: (Boolean) -> Unit,
     onForceLandscape: (Boolean) -> Unit,
     onIsolation: (Boolean) -> Unit,
+    onLegacyMirror: (Boolean) -> Unit,
+    onNavOnLeft: (Boolean) -> Unit,
+    onNavFraction: (Float) -> Unit,
+    onCloseApps: () -> Unit,
     onShizuku: () -> Unit,
+    bluetoothTrigger: Boolean,
+    bluetoothMac: String,
+    bluetoothName: String,
+    bluetoothDevices: List<Pair<String, String>>,
+    onBluetoothTrigger: (Boolean) -> Unit,
+    onSelectBluetoothDevice: (String, String) -> Unit,
+    onTestBluetooth: () -> Unit,
     onBack: () -> Unit,
 ) {
     Column(
@@ -643,13 +1388,35 @@ private fun SandboxSettingsScreen(
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Button(onClick = onBack) { Text("Назад") }
-            Text("Настройки песочницы", style = MaterialTheme.typography.headlineSmall)
+            Text("Настройки", style = MaterialTheme.typography.headlineSmall)
+        }
+        val settingsCtx = LocalContext.current
+        Button(onClick = { settingsCtx.startActivity(Intent(settingsCtx, QrScanActivity::class.java)) }, modifier = Modifier.fillMaxWidth()) {
+            Text("QR-код магнитолы")
+        }
+        OutlinedButton(onClick = { settingsCtx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }, modifier = Modifier.fillMaxWidth()) {
+            Text("Служба тача")
+        }
+        OutlinedButton(onClick = { requestBackgroundExemption(settingsCtx) }, modifier = Modifier.fillMaxWidth()) {
+            Text("Разрешить работу в фоне")
         }
         SettingRow("Автоподключаться при запуске", autoConnect, onAutoConnect)
         SettingRow("Приглушать телефон при трансляции", muteAudio, onMuteAudio)
-        SettingRow("Не гасить экран полностью (тусклый режим)", dimScreen, onDimScreen)
-        SettingRow("Принудительный ландшафт", forceLandscape, onForceLandscape)
+        SettingRow("Держать экран телефона включённым при трансляции", dimScreen, onDimScreen)
         SettingRow("Изоляция приложений (Shizuku)", isolation, onIsolation)
+        SettingRow("Режим зеркала (устаревший, MediaProjection)", legacyMirror, onLegacyMirror)
+        SettingRow("Навигация слева; выкл — справа", navOnLeft, onNavOnLeft)
+        Text("Ширина навигации/карт: ${(navFraction * 100).toInt()}%", style = MaterialTheme.typography.bodySmall)
+        androidx.compose.material3.Slider(
+            value = navFraction,
+            onValueChange = onNavFraction,
+            valueRange = 0.55f..0.85f,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        ShortcutCycleRows()
+        OutlinedButton(onClick = onCloseApps, modifier = Modifier.fillMaxWidth()) {
+            Text("Закрыть приложения в слотах")
+        }
         Text(
             "Shizuku: " + when {
                 !shizukuAvailable -> "не установлен/не запущен"
@@ -658,12 +1425,6 @@ private fun SandboxSettingsScreen(
             },
             style = MaterialTheme.typography.bodySmall,
         )
-        if (isolation && (!shizukuAvailable || !shizukuGranted)) {
-            Text(
-                "Изоляция требует Shizuku с разрешением. Без него приложения запускаются на основном экране телефона.",
-                style = MaterialTheme.typography.bodySmall,
-            )
-        }
         OutlinedButton(onClick = onShizuku, modifier = Modifier.fillMaxWidth()) {
             Text(
                 when {
@@ -672,6 +1433,48 @@ private fun SandboxSettingsScreen(
                     else -> "Открыть Shizuku"
                 },
             )
+        }
+        SettingRow("Запускать по Bluetooth", bluetoothTrigger, onBluetoothTrigger)
+        if (bluetoothTrigger) {
+            Text(
+                "Устройство: " + (bluetoothName.ifBlank { "не выбрано" }) +
+                    (if (bluetoothMac.isNotBlank()) " ($bluetoothMac)" else ""),
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (bluetoothDevices.isEmpty()) {
+                Text(
+                    "Сопряжённые устройства не найдены. Сопрягите магнитолу в настройках Bluetooth; при первом вопросе разрешите доступ к устройствам поблизости.",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            } else {
+                bluetoothDevices.forEach { (name, mac) ->
+                    val selected = mac.equals(bluetoothMac, ignoreCase = true)
+                    OutlinedButton(
+                        onClick = { onSelectBluetoothDevice(mac, name) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text((if (selected) "✓ " else "") + "$name — $mac")
+                    }
+                }
+            }
+            OutlinedButton(
+                onClick = onTestBluetooth,
+                modifier = Modifier.fillMaxWidth(),
+                enabled = bluetoothMac.isNotBlank(),
+            ) {
+                Text("Проверить запуск по Bluetooth")
+            }
+            Text(
+                "Когда выбранное устройство подключается, JettaBridge открывается и пытается подключиться к магнитоле. Android может запретить фоновый запуск — тогда появится уведомление, нажмите на него.",
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+        val context = LocalContext.current
+        OutlinedButton(
+            onClick = { context.startActivity(Intent(context, MainActivity::class.java)) },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Диагностика и подключение")
         }
     }
 }

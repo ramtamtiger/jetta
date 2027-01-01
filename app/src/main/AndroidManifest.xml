@@ -24,15 +24,23 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <!-- Mirror audio capture (AudioPlaybackCapture). -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Shizuku privileged shell (optional isolation). -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
     <!-- Optional Bluetooth trigger. -->
+    <uses-permission android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
-    <!-- Optional forced landscape for apps launched from the sandbox. -->
+    <!-- Optional forced forced landscape for apps launched from the sandbox. -->
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+    <!-- Persistent application dock on the isolated head-unit display (granted via Shizuku appops). -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- Diagnostics export writes a log file into app-specific storage only. -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -49,6 +57,8 @@
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
+        <!-- Needed on Android 11+ to open the Shizuku manager from the settings screen. -->
+        <package android:name="moe.shizuku.manager" />
     </queries>
 
     <application
@@ -82,9 +92,17 @@
             android:name="rikka.shizuku.ShizukuProvider"
             android:authorities="${applicationId}.shizuku"
             android:enabled="true"
-            android:exported="false"
+            android:exported="true"
             android:multiprocess="false"
             android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+        <activity
+            android:name=".ui.CarFaceActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden|uiMode"
+            android:theme="@style/Theme.JettaBridge" />
+
+
 
         <activity
             android:name=".ui.QrScanActivity"
@@ -95,13 +113,23 @@
             android:name=".ui.SandboxActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:screenOrientation="landscape"
             android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Starts the sandbox/auto-connect when the selected Bluetooth device connects. -->
+        <receiver
+            android:name=".core.bluetooth.BluetoothTriggerReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+                <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
+            </intent-filter>
+        </receiver>
 
         <service
             android:name=".LinkService"

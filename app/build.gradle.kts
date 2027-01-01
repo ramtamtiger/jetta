@@ -15,8 +15,8 @@ android {
         // two-argument API; Android 14 rejects that for targetSdk >= 34.
         // Keep compileSdk 34, but run with target 33 so the SDK still works.
         targetSdk = 33
-        versionCode = 31
-        versionName = "1.15.0"
+        versionCode = 60
+        versionName = "1.24.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }

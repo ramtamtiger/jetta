@@ -28,6 +28,13 @@ object QingLinkAudio {
     private const val TAG = "QingLinkAudio"
     private const val SAMPLE_RATE = 48_000
     private const val CHANNELS = 2
+    // 1.18.0: PCM channel recovery, adapted from Jetta Link 0.8.1 (AaAudioOutput /
+    // MocoAudioOutput / MocoAaSound): re-init and re-play the media channel after a failed
+    // send, drop stale capture, fade back in, and log spontaneous pauses up to 6 seconds.
+    private const val MAX_RECOVERY_ATTEMPTS = 3
+    private const val RECOVERY_WINDOW_MS = 30_000L
+    private const val FADE_FRAMES = 24_000
+    private const val SILENCE_PEAK = 24
 
     private var manager: AudioManager? = null
     private var appContext: Context? = null
@@ -171,21 +178,126 @@ object QingLinkAudio {
                     "AUDIO_CAPTURE_START sampleRate=$SAMPLE_RATE channels=$CHANNELS encoding=pcm16",
                 )
                 val buffer = ByteArray(maxOf(4096, minBuffer))
+                val discard = ByteArray(maxOf(4096, minBuffer))
                 var frames = 0L
                 var lastLog = System.currentTimeMillis()
                 var lastSendFailed = false
+                var recoveryAttempts = 0
+                var recoveryWindowStart = 0L
+                var nextRecoveryAt = 0L
+                var rampFrames = 0
+                var everAudio = false
+                var silentSince = 0L
+                var pause3Logged = false
+                var pause6Logged = false
+                var lastStaleLog = 0L
                 while (capturing) {
                     val read = record.read(buffer, 0, buffer.size)
                     if (read > 0) {
-                        val ok = m.sendMediaPcm(buffer, 0, read)
-                        frames += read
-                        if (!ok && !lastSendFailed) {
-                            Diag.log.warn(TAG, "AUDIO_SEND ok=false")
-                        }
-                        lastSendFailed = !ok
                         val now = System.currentTimeMillis()
+
+                        // Spontaneous-pause diagnostics (silence after real audio was flowing).
+                        val peak = pcmPeak(buffer, read)
+                        if (peak > SILENCE_PEAK) {
+                            if (silentSince > 0L) {
+                                val silentMs = now - silentSince
+                                if (pause3Logged) {
+                                    Diag.log.info(
+                                        TAG,
+                                        "AUDIO_SELF_PAUSE_END silentMs=$silentMs sendFailed=$lastSendFailed recoveryAttempts=$recoveryAttempts",
+                                    )
+                                }
+                                silentSince = 0L
+                                pause3Logged = false
+                                pause6Logged = false
+                            }
+                            everAudio = true
+                        } else if (everAudio) {
+                            if (silentSince == 0L) silentSince = now
+                            val silentMs = now - silentSince
+                            if (!pause3Logged && silentMs >= 3_000L) {
+                                pause3Logged = true
+                                Diag.log.warn(
+                                    TAG,
+                                    "AUDIO_SELF_PAUSE silentMs=$silentMs sendFailed=$lastSendFailed recoveryAttempts=$recoveryAttempts",
+                                )
+                            }
+                            if (!pause6Logged && silentMs >= 6_000L) {
+                                pause6Logged = true
+                                Diag.log.warn(
+                                    TAG,
+                                    "AUDIO_SELF_PAUSE_6S silentMs=$silentMs sendFailed=$lastSendFailed recoveryAttempts=$recoveryAttempts",
+                                )
+                            }
+                        }
+
+                        if (rampFrames > 0) {
+                            rampFrames = pcmFade(buffer, read, rampFrames)
+                        }
+                        val sendStart = System.currentTimeMillis()
+                        val ok = m.sendMediaPcm(buffer, 0, read)
+                        val sendMs = System.currentTimeMillis() - sendStart
+                        if (sendMs >= 120L) {
+                            // A slow send means AudioRecord kept recording while the channel was
+                            // congested. Discard that backlog: replaying it after the hiccup is
+                            // the stale-audio effect fixed in Jetta Link 0.8.1.
+                            val backlog = drainRecord(record, discard)
+                            if (backlog > 0) {
+                                val afterSend = System.currentTimeMillis()
+                                if (afterSend - lastStaleLog >= 1_000L) {
+                                    lastStaleLog = afterSend
+                                    Diag.log.warn(
+                                        TAG,
+                                        "AUDIO_PCM_STALE_DROP bytes=$backlog sendMs=$sendMs sendOk=$ok",
+                                    )
+                                }
+                            }
+                        }
+                        frames += read
+                        if (ok) {
+                            if (recoveryAttempts > 0) {
+                                Diag.log.info(TAG, "AUDIO_PCM_RECOVERED attempts=$recoveryAttempts")
+                                recoveryAttempts = 0
+                                recoveryWindowStart = 0L
+                            }
+                            lastSendFailed = false
+                        } else {
+                            if (!lastSendFailed) Diag.log.warn(TAG, "AUDIO_SEND ok=false")
+                            lastSendFailed = true
+                            if (recoveryWindowStart == 0L || now - recoveryWindowStart > RECOVERY_WINDOW_MS) {
+                                recoveryWindowStart = now
+                                recoveryAttempts = 0
+                                nextRecoveryAt = 0L
+                            }
+                            if (recoveryAttempts < MAX_RECOVERY_ATTEMPTS && now >= nextRecoveryAt) {
+                                recoveryAttempts++
+                                val delayMs = 1000L shl (recoveryAttempts - 1)
+                                nextRecoveryAt = now + delayMs
+                                Diag.log.warn(
+                                    TAG,
+                                    "AUDIO_PCM_RECOVERY attempt=$recoveryAttempts/$MAX_RECOVERY_ATTEMPTS " +
+                                        "backoffMs=${if (recoveryAttempts < MAX_RECOVERY_ATTEMPTS) (1000L shl recoveryAttempts) else 0}",
+                                )
+                                recoveryWindowStart = if (recoveryWindowStart == 0L) now else recoveryWindowStart
+                                mediaInitAck = CountDownLatch(1)
+                                val initOk = m.sendMediaInit(SAMPLE_RATE, CHANNELS, 16)
+                                val ack = mediaInitAck.await(2, TimeUnit.SECONDS)
+                                val playOk = m.sendMediaPlay()
+                                Diag.log.info(
+                                    TAG,
+                                    "AUDIO_PCM_RECOVERY_SENT attempt=$recoveryAttempts init=$initOk ack=$ack play=$playOk",
+                                )
+                                // Throw away the capture buffered during the failure/re-init:
+                                // otherwise old fragments would be sent after the new Init/Play.
+                                drainRecord(record, discard)
+                                rampFrames = FADE_FRAMES
+                            }
+                        }
                         if (now - lastLog >= 1_000L) {
-                            Diag.log.info(TAG, "AUDIO_FRAME bytes_per_sec=$frames send_ok=${!lastSendFailed}")
+                            Diag.log.info(
+                                TAG,
+                                "AUDIO_FRAME bytes_per_sec=$frames send_ok=${!lastSendFailed} recoveryAttempts=$recoveryAttempts",
+                            )
                             frames = 0
                             lastLog = now
                         }
@@ -210,5 +322,56 @@ object QingLinkAudio {
         }, "qinglink-audio-capture").apply { isDaemon = true }
         captureThread = thread
         thread.start()
+    }
+
+    /** Peak absolute 16-bit sample in the captured buffer. */
+    private fun pcmPeak(buffer: ByteArray, bytes: Int): Int {
+        var peak = 0
+        var i = 0
+        while (i + 1 < bytes) {
+            var sample = (buffer[i].toInt() and 0xFF) or (buffer[i + 1].toInt() shl 8)
+            if (sample >= 0x8000) sample -= 0x10000
+            val value = if (sample < 0) -sample else sample
+            if (value > peak) peak = value
+            i += 2
+        }
+        return peak
+    }
+
+    /** Linear fade-in for the first frames after a successful PCM channel recovery. */
+    private fun pcmFade(buffer: ByteArray, bytes: Int, startRemaining: Int): Int {
+        var remaining = startRemaining
+        var i = 0
+        while (i + 3 < bytes && remaining > 0) {
+            val gain = 1f - remaining.toFloat() / FADE_FRAMES.toFloat()
+            val left = ((buffer[i].toInt() and 0xFF) or (buffer[i + 1].toInt() shl 8)).toShort().toInt()
+            val right = ((buffer[i + 2].toInt() and 0xFF) or (buffer[i + 3].toInt() shl 8)).toShort().toInt()
+            val newLeft = (left * gain).toInt()
+            val newRight = (right * gain).toInt()
+            buffer[i] = (newLeft and 0xFF).toByte()
+            buffer[i + 1] = ((newLeft shr 8) and 0xFF).toByte()
+            buffer[i + 2] = (newRight and 0xFF).toByte()
+            buffer[i + 3] = ((newRight shr 8) and 0xFF).toByte()
+            remaining--
+            i += 4
+        }
+        return remaining
+    }
+
+    /** Non-blocking disposal of audio captured while the channel was down. Returns bytes dropped. */
+    private fun drainRecord(record: AudioRecord, sink: ByteArray): Int {
+        var drained = 0
+        runCatching {
+            var guard = 0
+            while (guard < 64) {
+                val n = record.read(sink, 0, sink.size, AudioRecord.READ_NON_BLOCKING)
+                if (n <= 0) break
+                drained += n
+                guard++
+            }
+        }.onFailure {
+            Diag.log.warn(TAG, "AUDIO_PCM_DRAIN_FAILED ${it.javaClass.simpleName}: ${it.message}")
+        }
+        return drained
     }
 }

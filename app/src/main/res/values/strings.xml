@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Jetta Bridge</string>
+    <string name="app_name">Jetta Play</string>
 
     <!-- Accessibility service -->
-    <string name="accessibility_service_label">Jetta Bridge touch bridge</string>
+    <string name="accessibility_service_label">Jetta Play touch bridge</string>
     <string name="accessibility_service_description">Replays taps and swipes sent by the head unit onto this phone while mirroring is active. It never reads window content and never inspects other apps.</string>
 
     <!-- Transport states -->
@@ -42,7 +42,7 @@
     <!-- Diagnostics -->
     <string name="diagnostics_title">Diagnostics</string>
     <string name="diagnostics_export">Export log</string>
-    <string name="diagnostics_share_title">Share Jetta Bridge log</string>
+    <string name="diagnostics_share_title">Share Jetta Play log</string>
     <string name="diagnostics_clear">Clear log</string>
     <string name="diagnostics_build">Build</string>
     <string name="diagnostics_frames_in">Frames in</string>

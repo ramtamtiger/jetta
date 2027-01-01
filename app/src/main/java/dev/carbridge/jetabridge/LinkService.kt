@@ -6,7 +6,9 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -40,6 +42,7 @@ class LinkService : LifecycleService() {
     private lateinit var linkSession: LinkSession
     private lateinit var wakeLock: LinkWakeLock
     private var mirrorEngine: ScreenMirrorEngine? = null
+    private var screenReceiver: BroadcastReceiver? = null
 
     /** Set when the OS revoked capture because the screen turned off. */
     private var mirrorStoppedByScreen = false
@@ -54,6 +57,33 @@ class LinkService : LifecycleService() {
         super.onCreate()
         Diag.log.info(TAG, "Service created")
         createNotificationChannel()
+        // 1.23.2: log real screen-off/on transitions to verify car-UI survives with the panel off.
+        try {
+            val rec = object : BroadcastReceiver() {
+                override fun onReceive(c: Context, i: Intent) {
+                    val pm = c.getSystemService(android.os.PowerManager::class.java)
+                    val km = c.getSystemService(android.app.KeyguardManager::class.java)
+                    Diag.log.info(
+                        "PowerState",
+                        "SCREEN_STATE action=${i.action?.substringAfterLast('.')} interactive=${pm?.isInteractive} " +
+                            "keyguard=${km?.isKeyguardLocked} powerSave=${pm?.isPowerSaveMode}",
+                    )
+                    Diag.log.info(
+                        "CameraContext",
+                        "CAMERA_CONTEXT event=${i.action?.substringAfterLast('.')} interactive=${pm?.isInteractive} " +
+                            "keyguard=${km?.isKeyguardLocked} qingLinkSession=$qingLinkSessionActive",
+                    )
+                }
+            }
+            registerReceiver(rec, IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            })
+            screenReceiver = rec
+        } catch (t: Throwable) {
+            Diag.log.warn(TAG, "SCREEN_RECEIVER_FAILED ${t.javaClass.simpleName}: ${t.message}")
+        }
 
         transportManager = TransportManager(lifecycleScope, Diag.log)
         linkSession = LinkSession(lifecycleScope, transportManager, BuildConfig.VERSION_NAME)
@@ -148,6 +178,7 @@ class LinkService : LifecycleService() {
             ACTION_STOP_QINGLINK_MIRROR -> {
                 dev.carbridge.jetabridge.core.qinglink.QingLinkClient.stopCasting()
             }
+            ACTION_START_QINGLINK_ISOLATED -> startQingLinkIsolated()
             ACTION_START_QINGLINK_SESSION -> startQingLinkSessionInternal()
             ACTION_STOP_QINGLINK_SESSION -> stopQingLinkSessionInternal()
             ACTION_REFRESH_POWER -> updateWakeLock()
@@ -173,13 +204,22 @@ class LinkService : LifecycleService() {
     private fun updateWakeLock() {
         ownLinkRunning = ownLinkWakeNeeded
         if (ownLinkWakeNeeded || qingLinkSessionActive) {
-            wakeLock.acquire(
-                wifi = qingLinkSessionActive,
-                dimScreen = qingLinkSessionActive &&
-                    dev.carbridge.jetabridge.core.sandbox.SandboxStore.dimScreen(this),
-            )
+            // 1.24.1: the real HyperOS screen-off stops VirtualDisplay rendering even though
+            // QingLink stays connected. The "Не гасить экран" switch (dimScreen) is now honoured
+            // in car-UI too: ON = bright wake lock, OFF = real screen-off (video may freeze).
+            val wantBright = qingLinkSessionActive &&
+                dev.carbridge.jetabridge.core.sandbox.SandboxStore.dimScreen(this)
+            if (qingLinkSessionActive) {
+                Diag.log.info(TAG, "SCREEN_WAKE_LOCK_POLICY carUi=${dev.carbridge.jetabridge.core.sandbox.SandboxStore.isolation(this)} keepScreenOn=$wantBright")
+            }
+            runCatching {
+                wakeLock.acquire(
+                    wifi = qingLinkSessionActive,
+                    dimScreen = wantBright,
+                )
+            }.onFailure { Diag.log.warn(TAG, "WAKE_LOCK_UPDATE_FAILED ${it.javaClass.simpleName}: ${it.message}") }
         } else {
-            wakeLock.release()
+            runCatching { wakeLock.release() }
         }
     }
 
@@ -301,6 +341,24 @@ class LinkService : LifecycleService() {
     }
 
     /**
+     * 1.19.0 car-UI start: NO MediaProjection, NO screen-capture consent, NO AudioRouteMute.
+     * Foreground notification is promoted with the connectedDevice type only.
+     */
+    private fun startQingLinkIsolated() {
+        val ctx = applicationContext
+        val isolation = dev.carbridge.jetabridge.core.sandbox.SandboxStore.isolation(ctx)
+        val shizuku = dev.carbridge.jetabridge.core.sandbox.SandboxIsolation.isShizukuReady()
+        Diag.log.info(TAG, "QINGLINK_ISOLATED_START isolation=$isolation shizuku=$shizuku api=${Build.VERSION.SDK_INT}")
+        if (!isolation || !shizuku) {
+            Diag.log.warn(TAG, "QINGLINK_ISOLATED_REFUSED isolation=$isolation shizuku=$shizuku")
+            LinkStatus.update { it.copy(lastError = "Car-UI недоступен: включите изоляцию и разрешите Shizuku") }
+            return
+        }
+        startForegroundCompat()
+        dev.carbridge.jetabridge.core.qinglink.QingLinkClient.attachIsolated(ctx)
+    }
+
+    /**
      * The mediaProjection foreground type must already be active when getMediaProjection()
      * and createVirtualDisplay() are called. Android 10+ enforces the service type, and
      * Android 14 additionally requires FOREGROUND_SERVICE_MEDIA_PROJECTION.
@@ -337,6 +395,8 @@ class LinkService : LifecycleService() {
 
     override fun onDestroy() {
         Diag.log.info(TAG, "Service destroyed")
+        runCatching { screenReceiver?.let { unregisterReceiver(it) } }
+        screenReceiver = null
         mirrorEngine?.stop()
         mirrorEngine = null
         runCatching { dev.carbridge.jetabridge.core.qinglink.QingLinkClient.stopCasting() }
@@ -414,6 +474,7 @@ class LinkService : LifecycleService() {
         const val ACTION_STOP_MIRROR = "dev.carbridge.jetabridge.STOP_MIRROR"
         const val ACTION_START_QINGLINK_MIRROR = "dev.carbridge.jetabridge.START_QINGLINK_MIRROR"
         const val ACTION_STOP_QINGLINK_MIRROR = "dev.carbridge.jetabridge.STOP_QINGLINK_MIRROR"
+        const val ACTION_START_QINGLINK_ISOLATED = "dev.carbridge.jetabridge.START_QINGLINK_ISOLATED"
         const val ACTION_START_QINGLINK_SESSION = "dev.carbridge.jetabridge.START_QINGLINK_SESSION"
         const val ACTION_STOP_QINGLINK_SESSION = "dev.carbridge.jetabridge.STOP_QINGLINK_SESSION"
         const val ACTION_REFRESH_POWER = "dev.carbridge.jetabridge.REFRESH_POWER"
@@ -470,6 +531,14 @@ class LinkService : LifecycleService() {
             start(
                 context,
                 Intent(context, LinkService::class.java).setAction(ACTION_STOP_QINGLINK_MIRROR),
+            )
+        }
+
+        /** 1.19.0: starts car-UI (isolation VirtualDisplay) without MediaProjection consent. */
+        fun startQingLinkIsolated(context: Context) {
+            start(
+                context,
+                Intent(context, LinkService::class.java).setAction(ACTION_START_QINGLINK_ISOLATED),
             )
         }
 

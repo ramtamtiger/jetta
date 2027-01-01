@@ -33,8 +33,10 @@ object AudioRouteMute {
         val max = savedMax ?: return
         runCatching {
             val manager = context.applicationContext.getSystemService(AudioManager::class.java) ?: return
-            manager.setStreamVolume(AudioManager.STREAM_MUSIC, volume.coerceIn(0, max), 0)
-            Diag.log.info(TAG, "AUDIO_ROUTE_RESTORE volume=$volume max=$max")
+            // saved=0 was observed on HyperOS and left media silent forever after restore.
+            val target = if (volume > 0) volume else (max / 2).coerceAtLeast(1)
+            manager.setStreamVolume(AudioManager.STREAM_MUSIC, target.coerceIn(0, max), 0)
+            Diag.log.info(TAG, "AUDIO_ROUTE_RESTORE saved=$volume target=$target max=$max")
         }.onFailure { Diag.log.warn(TAG, "AUDIO_ROUTE_RESTORE_ERROR ${it.message}") }
         savedVolume = null
         savedMax = null

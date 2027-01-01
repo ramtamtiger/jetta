@@ -10,6 +10,7 @@ import android.graphics.Shader
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.projection.MediaProjection
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
@@ -25,6 +26,9 @@ import com.qinggan.qinglink.api.md.TouchStreamListener
 import com.qinggan.qinglink.api.md.TouchStreamManager
 import dev.carbridge.jetabridge.core.diagnostics.Diag
 import dev.carbridge.jetabridge.core.audio.AudioRouteMute
+import dev.carbridge.jetabridge.core.audio.BluetoothAudioRoute
+import dev.carbridge.jetabridge.core.sandbox.SandboxIsolation
+import dev.carbridge.jetabridge.core.sandbox.SandboxStore
 import dev.carbridge.jetabridge.core.link.TouchEvent
 import dev.carbridge.jetabridge.core.mirror.MirrorTouchService
 import kotlin.math.min
@@ -57,6 +61,8 @@ object QingLinkMirror {
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private var virtualDisplay: VirtualDisplay? = null
+    /** True when [virtualDisplay] is our own SandboxIsolation display, not a MediaProjection one. */
+    @Volatile private var isolatedDisplayOwned = false
     private var castSurface: Surface? = null
     private var castStarted = false
     private var sawEncoderInit = false
@@ -72,6 +78,15 @@ object QingLinkMirror {
 
     @Volatile private var videoWidth = DEFAULT_WIDTH
     @Volatile private var videoHeight = DEFAULT_HEIGHT
+
+    // Isolation-mode single-finger tracking for injection into the virtual display.
+    private var isoDown = false
+    private var isoMoved = false
+    private var isoDownAt = 0L
+    private var isoDownX = 0f
+    private var isoDownY = 0f
+    private var isoLastX = 0f
+    private var isoLastY = 0f
 
     @Volatile var mirroring: Boolean = false
         private set
@@ -101,7 +116,7 @@ object QingLinkMirror {
             when (event) {
                 CastEvent.CAST_EVENT_REQUEST_CAST_START -> {
                     castRequestedByHu = true
-                    if (projection == null) {
+                    if (projection == null && !simpleSurfaceTest && !isolationCastAvailable()) {
                         status("Магнитола запросила видео. Нажмите «Начать трансляцию QingLink».")
                     } else if (sawCastInit) {
                         startCastIfNeeded()
@@ -135,17 +150,25 @@ object QingLinkMirror {
             status("SDK передал поверхность видео (surface=${surface != null})")
         }
 
-        override fun onCastPause(streamId: Int, reason: String?) {
-            trace("CAST_PAUSE stream=$streamId reason=${reason ?: "null"}")
+    override fun onCastPause(streamId: Int, reason: String?) {
+        val pm = appContext?.getSystemService(PowerManager::class.java)
+        val interactive = pm?.isInteractive
+        val screenOn = runCatching { pm?.isScreenOn }.getOrNull()
+        val powerSave = pm?.isPowerSaveMode
+        trace("CAST_PAUSE stream=$streamId reason=${reason ?: "null"} interactive=$interactive screenOn=$screenOn powerSave=$powerSave")
+        trace("CAMERA_CONTEXT event=VIDEO_PAUSE reason=${reason ?: "null"} interactive=$interactive possibleCameraOrHuSwitch=true")
             if (streamId != STREAM_ID) return
+            // Match 0.7.3: pause only suspends the stream. Keep the isolated display and the
+            // surface alive; keep castRequestedByHu/sawCastInit so resume does not depend on
+            // the head unit resending every event.
             castStarted = false
             sawCastStart = false
-            castRequestedByHu = false
-            trace("CAST_FLAGS_RESET reason=cast-pause")
+            trace("CAST_FLAGS_RESET reason=cast-pause mirroring=$mirroring isolated=$isolatedDisplayOwned")
             status("Видео QingLink на паузе: ${reason ?: "без причины"}")
         }
 
-        override fun onCastStart(streamId: Int) {
+    override fun onCastStart(streamId: Int) {
+        trace("CAMERA_CONTEXT event=VIDEO_START stream=$streamId")
             trace("CAST_START stream=$streamId")
             if (streamId != STREAM_ID) return
             sawCastStart = true
@@ -163,11 +186,27 @@ object QingLinkMirror {
             // startCast(0), so calling startCast from this callback would deadlock.
         }
 
-        override fun onCastStop(streamId: Int) {
-            trace("CAST_STOP stream=$streamId")
+    override fun onCastStop(streamId: Int) {
+        trace("CAST_STOP stream=$streamId mirroring=$mirroring isolated=$isolatedDisplayOwned")
+        trace("CAMERA_CONTEXT event=VIDEO_STOP stream=$streamId interactive=${appContext?.getSystemService(PowerManager::class.java)?.isInteractive}")
             if (streamId != STREAM_ID) return
-            status("Магнитола остановила видео QingLink")
-            releaseVirtualDisplay()
+            val keepIsolated = isolatedDisplayOwned && SandboxIsolation.isActive()
+            if (keepIsolated) {
+                // The head unit can stop/restart the cast when the phone screen turns on or the
+                // user opens the app. The isolated display is ours (not MediaProjection's), so
+                // keep it and all sandbox apps alive and only detach the old HU surface. A new
+                // surface arrives via onCastInit and is reattached by attachVirtualDisplayIfReady().
+                runCatching { virtualDisplay?.setSurface(null) }
+                    .onFailure { traceError("CAST_STOP_DETACH_SURFACE", it) }
+                trace(
+                    "CAST_STOP_KEEP_ISOLATED displayId=${SandboxIsolation.displayId} " +
+                        "virtualDisplay=${virtualDisplay != null} mirroring=$mirroring",
+                )
+                status("Магнитола остановила видео; экран песочницы остаётся на ГУ")
+            } else {
+                releaseVirtualDisplay()
+                status("Магнитола остановила видео QingLink")
+            }
             castSurface = null
             castStarted = false
             sawEncoderInit = false
@@ -248,20 +287,39 @@ object QingLinkMirror {
                         val interactive = appContext
                             ?.getSystemService(PowerManager::class.java)
                             ?.isInteractive
-                        trace("PROJECTION_STOPPED_BY_SYSTEM interactive=$interactive")
-                        status("Захват экрана остановлен системой")
-                        releaseVirtualDisplay()
+                        // Do not depend on the transient `mirroring` flag here: if our own
+                        // isolated display is alive it must survive projection loss (screen
+                        // off/on, lock/unlock, app switch).
+                        val keepIsolatedDisplay = isolatedDisplayOwned && SandboxIsolation.isActive()
+                        trace(
+                            "PROJECTION_STOPPED_BY_SYSTEM interactive=$interactive " +
+                                "keepIsolatedDisplay=$keepIsolatedDisplay mirroring=$mirroring",
+                        )
                         QingLinkAudio.stopCapture()
                         appContext?.let { AudioRouteMute.restore(it) }
                         projection = null
                         projectionCallback = null
-                        mirroring = false
-                        castStarted = false
-                        sawCastStart = false
-                        sawCastInit = false
-                        sawEncoderInit = false
-                        castRequestedByHu = false
-                        trace("CAST_FLAGS_RESET reason=projection-stopped")
+                        if (keepIsolatedDisplay) {
+                            // The isolated display is our own VirtualDisplay on the head-unit
+                            // surface; it does not depend on MediaProjection. Losing the
+                            // projection (screen turned off/on/locked) only stops audio capture.
+                            if (virtualDisplay != null) mirroring = true
+                            trace(
+                                "PROJECTION_LOST_KEEP_ISOLATED_DISPLAY displayId=${SandboxIsolation.displayId} " +
+                                    "castStarted=$castStarted mirroring=$mirroring",
+                            )
+                            status("Звук остановлен; видео песочницы на ГУ продолжает работать")
+                        } else {
+                            status("Захват экрана остановлен системой")
+                            releaseVirtualDisplay()
+                            mirroring = false
+                            castStarted = false
+                            sawCastStart = false
+                            sawCastInit = false
+                            sawEncoderInit = false
+                            castRequestedByHu = false
+                            trace("CAST_FLAGS_RESET reason=projection-stopped")
+                        }
                     }
                 }
             }
@@ -269,8 +327,9 @@ object QingLinkMirror {
         projectionCallback = callback
         runCatching { mediaProjection.registerCallback(callback, main) }
             .onFailure { traceError("PROJECTION_REGISTER_CALLBACK", it) }
-        QingLinkAudio.startCapture(mediaProjection)
-        AudioRouteMute.mute(context)
+        // 1.22.1: ALL sound goes through Bluetooth, never PCM and never muted phone.
+        val btRoute = BluetoothAudioRoute.routeAllToBluetooth(context)
+        trace("AUDIO_ROUTE_POLICY target=bluetooth legacy=true pcmCapture=false btConnected=$btRoute")
         // Do NOT reset the HU event flags here. On the real head unit ENCODER_INIT,
         // onCastInit and REQUEST_CAST_START arrive immediately after QingLink connects,
         // while the user is still looking at the screen-capture consent dialog. Resetting
@@ -288,6 +347,35 @@ object QingLinkMirror {
         // TCP-only fallback that prepares the local cast object.
         if (castRequestedByHu && sawCastInit) {
             trace("PROJECTION_ATTACH_START_CAST reason=hu-events-already-received")
+            startCastIfNeeded()
+        } else if (!QingLinkClient.wifiDirectActive) {
+            main.postDelayed({ tcpFallbackStart() }, 1_500L)
+        } else {
+            scheduleHuWaitLog()
+        }
+    }
+
+    /**
+     * 1.19.0 car-UI path: start/continue the QingLink cast WITHOUT MediaProjection.
+     *
+     * In isolation mode the video is rendered by our own VirtualDisplay created directly by
+     * DisplayManager, so no screen capture consent is needed. Audio is NOT captured via
+     * AudioPlaybackCapture in this mode: the phone keeps its normal media route (Bluetooth
+     * A2DP to the head unit, or the phone speaker). We therefore neither call
+     * AudioRouteMute.mute() nor start QingLinkAudio capture here.
+     */
+    fun attachIsolated(context: Context) {
+        appContext = context.applicationContext
+        trace("PROJECTION_ATTACH_SKIPPED reason=no-capture")
+        trace("CAR_UI_MODE active=true noProjection=true")
+        runCatching { appContext?.let { BluetoothAudioRoute.routeAllToBluetooth(it) } }
+            .onFailure { trace("AUDIO_ROUTE_BT_ERROR ${it.javaClass.simpleName}: ${it.message}") }
+        // If a legacy projection was active, stop it (also restores any muted media route).
+        releaseProjection(stopSystemProjection = true)
+        status("Car-UI: экран без захвата. Звук идёт через Bluetooth магнитолы или динамик телефона.")
+        attachVirtualDisplayIfReady()
+        if (castRequestedByHu && sawCastInit) {
+            trace("ISOLATED_ATTACH_START_CAST reason=hu-events-already-received")
             startCastIfNeeded()
         } else if (!QingLinkClient.wifiDirectActive) {
             main.postDelayed({ tcpFallbackStart() }, 1_500L)
@@ -320,14 +408,15 @@ object QingLinkMirror {
             trace("CAST_START_SKIPPED reason=castManager-null")
             return
         }
-        if (projection == null && !simpleSurfaceTest) {
-            trace("CAST_START_SKIPPED reason=projection-null")
+        if (projection == null && !simpleSurfaceTest && !isolationCastAvailable()) {
+            trace("CAST_START_SKIPPED reason=projection-null-isolation-unavailable")
             return
         }
         castStarted = true
         trace(
-            "CAST_START_BEFORE stream=$STREAM_ID projection=true " +
-                "connected=${QingLinkClient.connected} sawCastInit=$sawCastInit sawEncoderInit=$sawEncoderInit",
+            "CAST_START_BEFORE stream=$STREAM_ID projection=${projection != null} " +
+                "isolated=$isolatedDisplayOwned connected=${QingLinkClient.connected} " +
+                "sawCastInit=$sawCastInit sawEncoderInit=$sawEncoderInit",
         )
         val attempt = runCatching { cast.startCast(STREAM_ID) }
         attempt
@@ -339,7 +428,8 @@ object QingLinkMirror {
 
     /** TCP-only fallback for the PC emulator, which sends no HU cast events. */
     private fun tcpFallbackStart() {
-        if (mirroring || projection == null || castStarted) return
+        if (mirroring || castStarted) return
+        if (projection == null && !simpleSurfaceTest && !isolationCastAvailable()) return
         if (QingLinkClient.wifiDirectActive) return
         castRequestedByHu = true
         if (sawCastInit) {
@@ -366,6 +456,24 @@ object QingLinkMirror {
         trace("VIDEO_CONFIGURATION values=${cfg?.joinToString(",") ?: "null"}")
     }
 
+    private fun isolationDensityFor(height: Int): Int =
+        (160 * height / 480).coerceIn(160, 480)
+
+    /**
+     * True when the cast can run on our own isolated VirtualDisplay. That display is created by
+     * DisplayManager and fed straight to the head-unit surface, so it does not need
+     * MediaProjection at all (MediaProjection is only used for optional audio capture in this
+     * mode). Keeping this independent of the projection is what lets the video survive a
+     * projection revoke / screen on-off / lock cycle.
+     */
+    private fun isolationCastAvailable(): Boolean {
+        if (isolatedDisplayOwned && SandboxIsolation.isActive()) return true
+        val context = appContext ?: return false
+        return runCatching {
+            SandboxStore.isolation(context) && SandboxIsolation.isShizukuReady()
+        }.getOrDefault(false)
+    }
+
     private fun attachVirtualDisplayIfReady() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             main.post { attachVirtualDisplayIfReady() }
@@ -373,20 +481,75 @@ object QingLinkMirror {
         }
         val surface = castSurface
         val mediaProjection = projection
-        if (surface == null || !surface.isValid || (mediaProjection == null && !simpleSurfaceTest)) {
+        if (surface == null || !surface.isValid) {
             trace(
-                "CAPTURE_ATTACH_WAIT surface=${surface != null} valid=${surface?.isValid} projection=${mediaProjection != null}",
+                "CAPTURE_ATTACH_WAIT surface=${surface != null} valid=${surface?.isValid} " +
+                    "projection=${mediaProjection != null}",
             )
-            return
-        }
-        if (virtualDisplay != null) {
-            runCatching { virtualDisplay?.setSurface(surface) }
-                .onFailure { traceError("CAPTURE_SET_SURFACE", it) }
             return
         }
         if (simpleSurfaceTest) {
             startSimpleSurface(surface)
             return
+        }
+        if (isolatedDisplayOwned && !SandboxIsolation.isActive()) {
+            trace("CAPTURE_ISOLATED_DISPLAY_STALE")
+            isolatedDisplayOwned = false
+            virtualDisplay = null
+        }
+        val existing = virtualDisplay
+        if (existing != null) {
+            // The cast was restarted by the head unit (or recovered after projection loss):
+            // reuse the isolated display and just attach the new HU surface.
+            val attached = runCatching { existing.setSurface(surface) }
+                .onFailure { traceError("CAPTURE_SET_SURFACE", it) }
+                .isSuccess
+            if (attached) mirroring = true
+            trace(
+                "CAPTURE_SURFACE_REATTACHED isolated=$isolatedDisplayOwned ok=$attached " +
+                    "valid=${surface.isValid} mirroring=$mirroring",
+            )
+            return
+        }
+        val context = appContext
+        val density = context?.resources?.displayMetrics?.densityDpi ?: 240
+        val isolationEnabled = context != null && SandboxStore.isolation(context)
+        val isolationUsable = isolationEnabled && isolationCastAvailable()
+        if (mediaProjection == null && !isolationUsable) {
+            trace(
+                "CAPTURE_ATTACH_WAIT surface=true valid=true projection=false " +
+                    "isolation=$isolationEnabled shizuku=${SandboxIsolation.isShizukuReady()}",
+            )
+            return
+        }
+        if (isolationEnabled) {
+            if (isolationUsable && context != null) {
+                trace("CAST_MODE=isolation")
+                // Apps render natively on this display, so density must give a normal car-screen
+                // logical size (~853x480dp for 1280x720), not the phone's 440dpi (which made the
+                // UI huge and Yandex Navi mis-layout its landscape view).
+                val isolationDensity = isolationDensityFor(videoHeight)
+                val own = SandboxIsolation.createDisplay(
+                    context,
+                    surface,
+                    videoWidth,
+                    videoHeight,
+                    isolationDensity,
+                )
+                if (own != null) {
+                    virtualDisplay = own
+                    isolatedDisplayOwned = true
+                    mirroring = true
+                    trace("CAPTURE_ATTACHED ${videoWidth}x${videoHeight} density=$isolationDensity mode=isolation")
+                    status("Изоляция: панели приложений и док на ГУ (${videoWidth}x${videoHeight})")
+                    // The old launcher Activity on the virtual display was removed: the dashboard
+                    // uses freeform app windows plus the persistent bottom dock (CarDock).
+                    return
+                }
+                trace("ISOLATION_FALLBACK reason=own-display-failed")
+            } else {
+                trace("ISOLATION_FALLBACK reason=shizuku-not-ready")
+            }
         }
         if (mediaProjection == null) {
             trace(
@@ -394,8 +557,6 @@ object QingLinkMirror {
             )
             return
         }
-        val context = appContext ?: return
-        val density = context.resources.displayMetrics.densityDpi
         trace("CAST_MODE=projection")
         val display: VirtualDisplay? = try {
             mediaProjection.createVirtualDisplay(
@@ -417,6 +578,7 @@ object QingLinkMirror {
             return
         }
         virtualDisplay = display
+        isolatedDisplayOwned = false
         mirroring = true
         trace("CAPTURE_ATTACHED ${videoWidth}x${videoHeight} density=$density surface=$surface")
         status("Трансляция QingLink запущена (${videoWidth}x${videoHeight})")
@@ -425,7 +587,21 @@ object QingLinkMirror {
     private fun resizeVirtualDisplayIfNeeded() {
         val display = virtualDisplay ?: return
         val context = appContext ?: return
-        runCatching { display.resize(videoWidth, videoHeight, context.resources.displayMetrics.densityDpi) }
+        val density = if (isolatedDisplayOwned) {
+            isolationDensityFor(videoHeight)
+        } else {
+            context.resources.displayMetrics.densityDpi
+        }
+        runCatching { display.resize(videoWidth, videoHeight, density) }
+            .onSuccess {
+                if (isolatedDisplayOwned) {
+                    SandboxIsolation.updateDisplayMetrics(videoWidth, videoHeight, density)
+                }
+                trace(
+                    "CAPTURE_RESIZE width=$videoWidth height=$videoHeight density=$density " +
+                        "isolated=$isolatedDisplayOwned",
+                )
+            }
             .onFailure { traceError("CAPTURE_RESIZE", it) }
     }
 
@@ -501,12 +677,16 @@ object QingLinkMirror {
     }
 
     private fun releaseVirtualDisplay() {
-        trace("CAPTURE_RELEASE mirroring=$mirroring")
+        trace("CAPTURE_RELEASE mirroring=$mirroring isolated=$isolatedDisplayOwned")
         stopSimpleSurface()
         runCatching { virtualDisplay?.release() }
             .onFailure { traceError("CAPTURE_RELEASE", it) }
         virtualDisplay = null
+        isolatedDisplayOwned = false
         mirroring = false
+        SandboxIsolation.releaseExternal()
+        isoDown = false
+        isoMoved = false
     }
 
     private fun releaseProjection(stopSystemProjection: Boolean) {
@@ -566,6 +746,10 @@ object QingLinkMirror {
 
     private fun handleTouch(event: MotionEvent) {
         if (!mirroring) return
+        if (SandboxIsolation.isActive()) {
+            handleIsolatedTouch(event)
+            return
+        }
         val screen = screenSize() ?: return
         val screenW = screen.x
         val screenH = screen.y
@@ -606,6 +790,53 @@ object QingLinkMirror {
                     touchDownAt.remove(pointerId)
                     sendTouch(pointerId, TouchEvent.Phase.CANCEL, event.getX(i), event.getY(i), 0, offsetX, offsetY, scale, screenW, screenH)
                 }
+            }
+        }
+    }
+
+    /** Head-unit touches while the isolated VirtualDisplay is the video source. */
+    private fun handleIsolatedTouch(event: MotionEvent) {
+        val w = videoWidth.coerceAtLeast(1)
+        val h = videoHeight.coerceAtLeast(1)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                isoDown = true
+                isoMoved = false
+                isoDownAt = SystemClock.uptimeMillis()
+                isoDownX = event.x.coerceIn(0f, (w - 1).toFloat())
+                isoDownY = event.y.coerceIn(0f, (h - 1).toFloat())
+                isoLastX = isoDownX
+                isoLastY = isoDownY
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (!isoDown) return
+                val x = event.x.coerceIn(0f, (w - 1).toFloat())
+                val y = event.y.coerceIn(0f, (h - 1).toFloat())
+                isoLastX = x
+                isoLastY = y
+                if (kotlin.math.abs(x - isoDownX) > 14f || kotlin.math.abs(y - isoDownY) > 14f) {
+                    isoMoved = true
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (!isoDown) return
+                isoDown = false
+                val x = event.x.coerceIn(0f, (w - 1).toFloat())
+                val y = event.y.coerceIn(0f, (h - 1).toFloat())
+                val duration = (SystemClock.uptimeMillis() - isoDownAt).toInt()
+                if (isoMoved) {
+                    Diag.log.info(TAG, "QING_TOUCH_ISOLATED phase=SWIPE from=${isoDownX.toInt()},${isoDownY.toInt()} to=${x.toInt()},${y.toInt()} duration=$duration")
+                    SandboxIsolation.injectSwipe(
+                        isoDownX.toInt(), isoDownY.toInt(), x.toInt(), y.toInt(), duration,
+                    )
+                } else {
+                    Diag.log.info(TAG, "QING_TOUCH_ISOLATED phase=TAP x=${x.toInt()} y=${y.toInt()} duration=$duration")
+                    SandboxIsolation.injectTap(x.toInt(), y.toInt())
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isoDown = false
+                isoMoved = false
             }
         }
     }

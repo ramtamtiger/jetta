@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Path
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -17,6 +18,7 @@ import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
 import dev.carbridge.jetabridge.core.diagnostics.Diag
 import dev.carbridge.jetabridge.core.link.TouchEvent
+import dev.carbridge.jetabridge.core.sandbox.SandboxIsolation
 import dev.carbridge.jetabridge.ui.SandboxActivity
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,11 +48,15 @@ class MirrorTouchService : AccessibilityService() {
     private val gestureInFlight = AtomicBoolean(false)
     private val overlayHandler = Handler(Looper.getMainLooper())
     private var overlayView: View? = null
+    private var virtualOverlayView: View? = null
+    private var virtualOverlayWm: WindowManager? = null
+    private var virtualOverlayDisplayId: Int = -1
 
     override fun onServiceConnected() {
         instance = this
         log.info(TAG, "Touch bridge service connected")
         syncSandboxOverlay()
+        syncVirtualOverlay()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -64,9 +70,82 @@ class MirrorTouchService : AccessibilityService() {
 
     override fun onDestroy() {
         removeSandboxOverlay()
+        removeVirtualOverlay()
         instance = null
         pending.clear()
         super.onDestroy()
+    }
+
+    /** Adds the ⌂ button on the isolated VirtualDisplay shown on the head unit. */
+    private fun syncVirtualOverlay() {
+        val wanted = virtualOverlayWantedId
+        if (wanted < 0) {
+            removeVirtualOverlay()
+            return
+        }
+        if (virtualOverlayView != null && virtualOverlayDisplayId == wanted) return
+        removeVirtualOverlay()
+        runCatching {
+            val dm = getSystemService(DisplayManager::class.java)
+                ?: throw IllegalStateException("no DisplayManager")
+            val display = dm.getDisplay(wanted) ?: throw IllegalStateException("display $wanted not found")
+            val displayContext = createDisplayContext(display)
+            val wm = displayContext.getSystemService(WINDOW_SERVICE) as? WindowManager
+                ?: throw IllegalStateException("no WindowManager for display $wanted")
+            val displayDensity = displayContext.resources.displayMetrics.density
+            val size = (52 * displayDensity).toInt()
+            val button = TextView(displayContext).apply {
+                text = "☰"
+                textSize = 24f
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                contentDescription = "Меню приложений"
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 26 * displayDensity
+                    setColor(Color.argb(225, 20, 58, 120))
+                }
+                elevation = 8f
+                setOnClickListener {
+                    Diag.log.info(TAG, "SANDBOX_HOME_OVERLAY_VIRTUAL clicked display=$wanted")
+                    SandboxIsolation.launchHome(this@MirrorTouchService)
+                }
+            }
+            val params = WindowManager.LayoutParams(
+                size,
+                size,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.END
+                x = (10 * displayDensity).toInt()
+                y = (10 * displayDensity).toInt()
+            }
+            wm.addView(button, params)
+            virtualOverlayView = button
+            virtualOverlayWm = wm
+            virtualOverlayDisplayId = wanted
+            Diag.log.info(TAG, "SANDBOX_HOME_OVERLAY_VIRTUAL shown display=$wanted")
+        }.onFailure {
+            Diag.log.warn(TAG, "SANDBOX_HOME_OVERLAY_VIRTUAL_ERROR display=$wanted ${it.javaClass.simpleName}: ${it.message}")
+            SandboxIsolation.onOverlayFailure("${it.javaClass.simpleName}: ${it.message}")
+        }
+    }
+
+    private fun removeVirtualOverlay() {
+        val view = virtualOverlayView
+        val wm = virtualOverlayWm
+        virtualOverlayView = null
+        virtualOverlayWm = null
+        virtualOverlayDisplayId = -1
+        if (view != null && wm != null) {
+            runCatching {
+                wm.removeView(view)
+                Diag.log.info(TAG, "SANDBOX_HOME_OVERLAY_VIRTUAL removed")
+            }
+        }
     }
 
     private fun syncSandboxOverlay() {
@@ -237,6 +316,16 @@ class MirrorTouchService : AccessibilityService() {
 
         @Volatile
         private var overlayWanted = false
+
+        @Volatile
+        private var virtualOverlayWantedId: Int = -1
+
+        /** Shows/hides the ⌂ overlay on the isolated VirtualDisplay; null removes it. */
+        fun setVirtualDisplayOverlay(displayId: Int?) {
+            virtualOverlayWantedId = displayId ?: -1
+            val service = instance ?: return
+            service.overlayHandler.post { service.syncVirtualOverlay() }
+        }
 
         /** Null until the user enables the service in accessibility settings. */
         val current: MirrorTouchService? get() = instance

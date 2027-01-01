@@ -82,6 +82,9 @@ object QingLinkClient {
         private set
     @Volatile var connected: Boolean = false
         private set
+    /** True from connectWifiDirect() until success, failure or stop. */
+    @Volatile var attemptInProgress: Boolean = false
+        private set
     /** True when the current relay was opened through Wi-Fi Direct (real head unit). */
     @Volatile var wifiDirectActive: Boolean = false
         private set
@@ -173,6 +176,7 @@ object QingLinkClient {
     }
 
     private fun stopSessionService() {
+        attemptInProgress = false
         appContext?.let { LinkService.stopQingLinkSession(it) }
     }
 
@@ -302,11 +306,13 @@ object QingLinkClient {
             linkReportedTrue = true
             if (!connected) {
                 connected = true
+                attemptInProgress = false
                 status("QingLink подключён. Разрешите захват экрана для трансляции.")
             }
         } else if (linkReportedTrue && connected) {
             linkReportedTrue = false
             connected = false
+            attemptInProgress = false
             status("QingLink отключён")
             QingLinkMirror.onConnectionLost()
             stopSessionService()
@@ -390,6 +396,7 @@ object QingLinkClient {
     fun connectWifiDirect(context: Context, target: WifiQrTarget) {
         initialize(context)
         val app = context.applicationContext
+        attemptInProgress = true
         LinkService.startQingLinkSession(app)
         scheduleConnect {
             connectGeneration++
@@ -408,6 +415,7 @@ object QingLinkClient {
 
                     override fun failed(reason: String) {
                         if (gen == connectGeneration) {
+                            attemptInProgress = false
                             this@QingLinkClient.status("Wi-Fi Direct: $reason")
                             LinkService.stopQingLinkSession(app)
                         }
@@ -630,6 +638,7 @@ object QingLinkClient {
     }
 
     private fun stopCurrent(announce: Boolean) {
+        attemptInProgress = false
         stopTrafficTicker()
         runCatching { wifiConnector?.close() }
         wifiConnector = null
@@ -650,5 +659,23 @@ object QingLinkClient {
             stopCurrent(announce = true)
             if (app != null) LinkService.stopQingLinkSession(app)
         }
+    }
+
+    /** 1.19.0: car-UI / isolation cast start that never creates a MediaProjection. */
+    fun attachIsolated(context: Context) {
+        if (!connected) {
+            status("Сначала подключитесь к QingLink")
+            return
+        }
+        val ctx = context.applicationContext
+        appContext = ctx
+        runCatching { QingLinkMirror.attachIsolated(ctx) }
+            .onFailure { error ->
+                status("Не удалось запустить Car-UI: ${error.javaClass.simpleName}: ${error.message}")
+                Diag.log.error(TAG, "QINGLINK_ATTACH_ISOLATED_FAILED ${error.javaClass.name}: ${error.message}")
+                error.stackTraceToString().lineSequence().take(20).forEach { line ->
+                    Diag.log.error(TAG, "  $line")
+                }
+            }
     }
 }
