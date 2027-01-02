@@ -9,6 +9,11 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.LinearGradient
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -29,9 +34,20 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -71,6 +87,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -975,13 +995,10 @@ private fun SandboxRoot(onVirtualDisplay: Boolean = false) {
         val isConnected = QingLinkClient.connected
         val isBusy = QingLinkClient.attemptInProgress
         val hasError = !isConnected && !isBusy && (status?.contains("Не удалось", true) == true || status?.contains("ошиб", true) == true)
-        JettaLogoHome(
+        JettaChromeHome(
             connected = isConnected,
             attemptInProgress = isBusy,
             error = hasError,
-            shizukuOk = shizukuAvailable && shizukuGranted,
-            a2dp = dev.carbridge.jetabridge.core.audio.BluetoothAudioRoute.bluetoothConnected(context),
-            appsCount = apps.size,
             onLetter = { letter, action ->
                 Diag.log.info("UI", "UI_LETTER_TAP letter=$letter action=$action")
                 when (action) {
@@ -992,14 +1009,254 @@ private fun SandboxRoot(onVirtualDisplay: Boolean = false) {
                     "display" -> { Diag.log.info("UI", "UI_SCREEN_OPEN name=display"); showDisplay = true }
                 }
             },
-            onQr = { context.startActivity(Intent(context, QrScanActivity::class.java)) },
-            onDiagnostics = {
-                val f = runCatching {
-                    dev.carbridge.jetabridge.core.diagnostics.DiagnosticsExporter.export(context, dev.carbridge.jetabridge.BuildConfig.VERSION_NAME)
-                }.getOrNull()
-                Toast.makeText(context, f?.let { "Журнал: ${it.name}" } ?: "Не удалось экспортировать журнал", Toast.LENGTH_LONG).show()
-            },
         )
+    }
+}
+
+/* 1.26.0: JETTA VS7 «Eurostile-хром» — реальные глифы Michroma, фаска, хром и волна блика. */
+private enum class ChromeLogoState { Off, Linking, On, Error }
+
+private val CHROME_OFF_STOPS = intArrayOf(
+    0xFF2A313B.toInt(), 0xFF20262E.toInt(), 0xFF1A1D22.toInt(), 0xFF15181E.toInt(),
+    0xFF1A1D22.toInt(), 0xFF171B21.toInt(), 0xFF101318.toInt(),
+)
+private val CHROME_ON_STOPS = intArrayOf(
+    0xFFD1D7DE.toInt(), 0xFFEFF2F6.toInt(), 0xFFB2BEC8.toInt(), 0xFF566270.toInt(),
+    0xFFBFC9D2.toInt(), 0xFFD6DCE2.toInt(), 0xFF8E9AA6.toInt(),
+)
+private val CHROME_ERROR_STOPS = intArrayOf(
+    0xFF6E242B.toInt(), 0xFF4E181D.toInt(), 0xFF3A1114.toInt(), 0xFF2A0C10.toInt(),
+    0xFF3A1114.toInt(), 0xFF300E12.toInt(), 0xFF200A0D.toInt(),
+)
+private val CHROME_STOP_POS = floatArrayOf(0f, 0.18f, 0.42f, 0.5f, 0.58f, 0.82f, 1f)
+
+private fun chromeStops(state: ChromeLogoState): IntArray = when (state) {
+    ChromeLogoState.On -> CHROME_ON_STOPS
+    ChromeLogoState.Error -> CHROME_ERROR_STOPS
+    else -> CHROME_OFF_STOPS
+}
+
+private fun chromeField(state: ChromeLogoState): Color = when (state) {
+    ChromeLogoState.On -> Color(0xFF0F1216)
+    ChromeLogoState.Error -> Color(0xFF150A0C)
+    else -> Color(0xFF101318)
+}
+
+private fun chromeHi(state: ChromeLogoState): Color = when (state) {
+    ChromeLogoState.On -> Color(0xFFFFFFFF)
+    ChromeLogoState.Error -> Color(0xFFFF9A9E)
+    ChromeLogoState.Linking -> Color(0xFFCBD6E0)
+    ChromeLogoState.Off -> Color(0xFF39424E)
+}
+
+private fun chromeLo(state: ChromeLogoState): Color = when (state) {
+    ChromeLogoState.On -> Color(0xFF46505C)
+    ChromeLogoState.Error -> Color(0xFF160607)
+    ChromeLogoState.Linking -> Color(0xFF070A0F)
+    ChromeLogoState.Off -> Color(0xFF04060A)
+}
+
+@Composable
+private fun JettaChromeHome(
+    connected: Boolean,
+    attemptInProgress: Boolean,
+    error: Boolean,
+    onLetter: (String, String) -> Unit,
+) {
+    var errorFlash by remember { mutableStateOf(false) }
+    LaunchedEffect(error) {
+        if (error) {
+            errorFlash = true
+            delay(2600)
+            errorFlash = false
+        }
+    }
+    val state = when {
+        errorFlash -> ChromeLogoState.Error
+        attemptInProgress -> ChromeLogoState.Linking
+        connected -> ChromeLogoState.On
+        else -> ChromeLogoState.Off
+    }
+    LaunchedEffect(connected, attemptInProgress, error) {
+        Diag.log.info("UI", "UI_STATUS_STATE connected=$connected attempt=$attemptInProgress error=$error")
+    }
+    LaunchedEffect(state) {
+        Diag.log.info("UI", "UI_CHROME_STATE state=${state.name}")
+    }
+    val inf = rememberInfiniteTransition(label = "jetta-chrome")
+    val linkPos by inf.animateFloat(
+        0f, 1f,
+        infiniteRepeatable(tween(2400, easing = LinearEasing), RepeatMode.Restart),
+        label = "chrome-link-sweep",
+    )
+    val glint by inf.animateFloat(
+        0f, 1f,
+        infiniteRepeatable(tween(7000, easing = LinearEasing), RepeatMode.Restart),
+        label = "chrome-on-glint",
+    )
+    val pulse by inf.animateFloat(
+        0.55f, 1f,
+        infiniteRepeatable(tween(1200, easing = LinearEasing), RepeatMode.Reverse),
+        label = "chrome-link-pulse",
+    )
+    val strips = listOf(
+        "J" to "connect", "E" to "apps", "T" to "settings", "T" to "sound", "A" to "display",
+    )
+    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0B0D11))) {
+        strips.forEachIndexed { index, (letter, action) ->
+            val linkPhase = (linkPos + index * 0.09f).let { it - kotlin.math.floor(it) }
+            val glintPhase = (glint + index * 0.04f).let { it - kotlin.math.floor(it) }
+            val glintPart = (glintPhase / 0.2142857f).coerceIn(0f, 1f)
+            val glintAlpha = if (glintPhase < 0.2142857f) {
+                (1f - kotlin.math.abs(glintPart - 0.5f) * 2f).coerceIn(0f, 1f) * 0.17f
+            } else 0f
+            val sweepAlpha = when (state) {
+                ChromeLogoState.Linking -> 0.72f * pulse
+                ChromeLogoState.On -> glintAlpha
+                else -> 0f
+            }
+            val sweepPhase = if (state == ChromeLogoState.Linking) linkPhase else glintPart
+            ChromeLogoStrip(
+                letter = letter,
+                state = state,
+                sweep = sweepPhase,
+                sweepAlpha = sweepAlpha,
+                hiPulse = pulse,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                onClick = { onLetter(letter, action) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChromeLogoStrip(
+    letter: String,
+    state: ChromeLogoState,
+    sweep: Float,
+    sweepAlpha: Float,
+    hiPulse: Float,
+    modifier: Modifier,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val typeface = remember {
+        runCatching { Typeface.createFromAsset(context.assets, "michroma.ttf") }.getOrElse { Typeface.DEFAULT_BOLD }
+    }
+    val interaction = remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
+    val glyphScale by animateFloatAsState(if (pressed) 0.982f else 1f, tween(120), label = "logo-press")
+    val targetStops = chromeStops(state)
+    val c0 by animateColorAsState(Color(targetStops[0]), tween(600), label = "chrome-c0")
+    val c1 by animateColorAsState(Color(targetStops[1]), tween(600), label = "chrome-c1")
+    val c2 by animateColorAsState(Color(targetStops[2]), tween(600), label = "chrome-c2")
+    val c3 by animateColorAsState(Color(targetStops[3]), tween(600), label = "chrome-c3")
+    val c4 by animateColorAsState(Color(targetStops[4]), tween(600), label = "chrome-c4")
+    val c5 by animateColorAsState(Color(targetStops[5]), tween(600), label = "chrome-c5")
+    val c6 by animateColorAsState(Color(targetStops[6]), tween(600), label = "chrome-c6")
+    val field by animateColorAsState(chromeField(state), tween(600), label = "chrome-field")
+    val hiColor by animateColorAsState(chromeHi(state), tween(600), label = "chrome-hi")
+    val loColor by animateColorAsState(chromeLo(state), tween(600), label = "chrome-lo")
+    val hiAlpha by animateFloatAsState(
+        when (state) {
+            ChromeLogoState.Off -> 0.55f
+            ChromeLogoState.Linking -> 0.85f * hiPulse
+            ChromeLogoState.On -> 0.91f
+            ChromeLogoState.Error -> 0.8f
+        },
+        tween(600),
+        label = "chrome-hi-alpha",
+    )
+    val facePaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
+    val hiPaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
+    val loPaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
+    val edgePaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
+    val pathPaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
+    val brushPaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
+    val sweepPaint = remember { AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG) }
+    val faceColors = intArrayOf(c0.toArgb(), c1.toArgb(), c2.toArgb(), c3.toArgb(), c4.toArgb(), c5.toArgb(), c6.toArgb())
+    Canvas(
+        modifier = modifier.clickable(
+            interactionSource = interaction,
+            indication = LocalIndication.current,
+            role = Role.Button,
+            onClick = onClick,
+        ),
+    ) {
+        drawRect(field)
+        drawIntoCanvas { composeCanvas ->
+            val canvas = composeCanvas.nativeCanvas
+            val w = size.width
+            val h = size.height
+            val fs = h * 0.885f
+            val capHeight = fs * 0.72f
+            val baseline = h * 0.5f + capHeight * 0.5f
+            val cx = w * 0.5f
+            val bevel = (1.5f + 0.55f * 7f) * (fs / 150f)
+            facePaint.typeface = typeface
+            facePaint.textSize = fs
+            facePaint.textAlign = AndroidPaint.Align.CENTER
+            facePaint.style = AndroidPaint.Style.FILL
+            hiPaint.typeface = typeface
+            hiPaint.textSize = fs
+            hiPaint.textAlign = AndroidPaint.Align.CENTER
+            hiPaint.style = AndroidPaint.Style.FILL
+            hiPaint.color = hiColor.copy(alpha = hiAlpha.coerceIn(0f, 1f)).toArgb()
+            loPaint.typeface = typeface
+            loPaint.textSize = fs
+            loPaint.textAlign = AndroidPaint.Align.CENTER
+            loPaint.style = AndroidPaint.Style.FILL
+            loPaint.color = loColor.toArgb()
+            edgePaint.typeface = typeface
+            edgePaint.textSize = fs
+            edgePaint.textAlign = AndroidPaint.Align.CENTER
+            edgePaint.style = AndroidPaint.Style.STROKE
+            edgePaint.strokeWidth = (1.2f * density).coerceAtLeast(1f)
+            edgePaint.color = 0x800A0D12.toInt()
+            canvas.save()
+            canvas.scale(glyphScale, glyphScale, cx, h * 0.5f)
+            canvas.drawText(letter, 0, 1, cx - bevel, baseline - bevel, hiPaint)
+            canvas.drawText(letter, 0, 1, cx + bevel, baseline + bevel, loPaint)
+            facePaint.shader = LinearGradient(
+                0f, baseline - capHeight, 0f, baseline,
+                faceColors, CHROME_STOP_POS, Shader.TileMode.CLAMP,
+            )
+            canvas.drawText(letter, 0, 1, cx, baseline, facePaint)
+            canvas.drawText(letter, 0, 1, cx, baseline, edgePaint)
+            pathPaint.typeface = typeface
+            pathPaint.textSize = fs
+            pathPaint.textAlign = AndroidPaint.Align.LEFT
+            pathPaint.style = AndroidPaint.Style.FILL
+            val glyphPath = Path()
+            val textWidth = pathPaint.measureText(letter)
+            pathPaint.getTextPath(letter, 0, 1, cx - textWidth * 0.5f, baseline, glyphPath)
+            canvas.save()
+            canvas.clipPath(glyphPath)
+            // Тонкий горизонтальный брашинг, как текстура шлифованной стали.
+            brushPaint.style = AndroidPaint.Style.STROKE
+            brushPaint.strokeWidth = (h * 0.0035f).coerceAtLeast(0.7f)
+            brushPaint.color = 0x12FFFFFF
+            var lineY = baseline - capHeight
+            while (lineY <= baseline) {
+                canvas.drawLine(cx - w * 0.44f, lineY, cx + w * 0.44f, lineY, brushPaint)
+                lineY += h * 0.018f
+            }
+            if (sweepAlpha > 0.001f) {
+                val centerX = -w * 0.6f + sweep * w * 2.2f
+                val halfBand = w * 0.25f
+                val sweepShader = LinearGradient(
+                    centerX - halfBand, baseline - capHeight,
+                    centerX + halfBand, baseline + capHeight * 0.3f,
+                    intArrayOf(0x00F2F8FF, 0xFFF2F8FF.toInt(), 0x00F2F8FF),
+                    floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP,
+                )
+                sweepPaint.shader = sweepShader
+                sweepPaint.alpha = (sweepAlpha.coerceIn(0f, 1f) * 255f).toInt()
+                canvas.drawRect(0f, baseline - capHeight * 1.2f, w, baseline + capHeight * 0.3f, sweepPaint)
+            }
+            canvas.restore()
+            canvas.restore()
+        }
     }
 }
 
